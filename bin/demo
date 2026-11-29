@@ -1,93 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Serving processes need to read the staged files as an unprivileged user
+umask 022
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
-
-prepare_secrets() {
-    # Demo support
-    # Restrict host traversal and let the non-root Envoy process read its mounted files
-    mkdir -p "$demo_dir/gateway"
-    chmod 700 "$demo_dir"
-    chmod 755 "$demo_dir/gateway"
-    (
-        umask 077
-        if [[ ! -s $demo_dir/gateway/localhost.key || ! -s $demo_dir/gateway/localhost.crt ]]; then
-            openssl req -x509 -newkey rsa:2048 -sha256 -noenc -days 365 -subj /CN=localhost \
-                -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' \
-                -keyout "$demo_dir/gateway/localhost.key" -out "$demo_dir/gateway/localhost.crt" 2>/dev/null
-        fi
-        if [[ ! -s $demo_dir/gateway/cookie-secret ]]; then
-            openssl rand -hex 32 | tr -d '\n' >"$demo_dir/gateway/cookie-secret"
-        fi
-        if [[ ! -s $demo_dir/gateway/client-secret ]]; then
-            printf '%s' demo-staff-secret >"$demo_dir/gateway/client-secret"
-        fi
-        if [[ ! -s $demo_dir/signing.key ]]; then
-            openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$demo_dir/signing.key" 2>/dev/null
-        fi
-        # Demo support
-        # The generated RSA key uses the standard public exponent 65537
-        modulus=$(openssl rsa -in "$demo_dir/signing.key" -noout -modulus | cut -d= -f2 | xxd -r -p | base64url)
-        jq -n --arg n "$modulus" \
-            '{keys:[{kty:"RSA", alg:"RS256", use:"sig", kid:"demo", e:"AQAB", n:$n}]}' >"$demo_dir/public.jwks"
-    )
-    chmod 644 "$demo_dir/gateway/"{localhost.crt,localhost.key,client-secret,cookie-secret} "$demo_dir/public.jwks"
-}
-
-fetch_huggingface() {
-    # Demo support
-    # Fetch the complete pinned tokenizer and safetensors snapshot before serving offline
-    local source=https://huggingface.co/peft-internal-testing/tiny-random-BertForSequenceClassification/resolve
-    local revision=325bf1727142e5f4216ca8e3eef68752321979ac file
-    mkdir "$work/huggingface"
-    cp examples/huggingface/model-settings.json "$work/huggingface/"
-    for file in config.json model.safetensors special_tokens_map.json tokenizer.json tokenizer_config.json vocab.txt; do
-        curl -fsSL --retry 2 --max-time 60 "$source/$revision/$file" -o "$work/huggingface/$file"
-    done
-    # Demo support
-    # The pinned built-in BERT architecture and tokenizer need no custom Hub code
-    jq -e '.model_type == "bert" and (has("auto_map") | not)' "$work/huggingface/config.json" >/dev/null
-    jq -e 'has("auto_map") | not' "$work/huggingface/tokenizer_config.json" >/dev/null
-}
-
-bootstrap() {
-    local attempt published
-    for ((attempt = 0; attempt < 30; attempt++)); do
-        if curl -fsS --max-time 2 http://127.0.0.1:4566/_ministack/health >/dev/null 2>&1; then
-            break
-        fi
-        sleep 1
-    done
-    ((attempt < 30)) || fail "MiniStack did not become ready"
-    if ! s3 s3api head-bucket --bucket "${bucket#s3://}" >/dev/null 2>&1; then
-        s3 s3 mb "$bucket"
-    fi
-    published=$(s3_has_object config/desired.json)
-    if [[ $published == false ]]; then
-        cp config/desired.json "$work/desired.json"
-        if [[ ! -s models/mlflow/artefacts/tiny-regressor/model/MLmodel ]]; then
-            just build-models
-        fi
-        fetch_huggingface
-        publish_model tiny-regressor 1 models/mlflow/artefacts/tiny-regressor models/mlflow/request.json
-        publish_model tiny-classifier 1 "$work/huggingface" examples/huggingface/request.json
-        publish_issuer demo urn:mlops-demo:local demo-inference "$demo_dir/public.jwks"
-        s3 s3 cp config/gateway.jq "$bucket/config/gateway.jq" --only-show-errors
-        put_desired "$work/desired.json"
-    fi
-}
-
-sync_helper() {
-    compose run --rm --no-deps -T sync "$@"
-}
-
-validate() {
-    compose run --rm --no-deps -T envoy --mode validate -c "$1"
-}
+source "$(dirname -- "${BASH_SOURCE[0]}")/release.sh"
 
 wait_for_gateway() {
     local attempt
     for ((attempt = 0; attempt < 30; attempt++)); do
-        if api -f "$gateway/ready" >/dev/null 2>&1 && machine_token >/dev/null 2>&1; then
+        if api -f "$gateway/ready" >/dev/null 2>&1; then
             return
         fi
         sleep 1
@@ -98,11 +19,10 @@ wait_for_gateway() {
 probe_gateway() {
     local token name version
     token=$(machine_token) || return
-    sync_helper desired >"$work/active.json" || return
-    jq -r '.models | keys[]' "$work/active.json" >"$work/models" || return
+    jq -r '.models | keys[]' "$1/desired.json" >"$work/models" || return
     while IFS= read -r name; do
-        version=$(jq -r --arg name "$name" '.models[$name].settings.parameters.version' "$work/active.json") || return
-        jq -c --arg name "$name" '.models[$name].request' "$work/active.json" \
+        version=$(jq -r --arg name "$name" '.models[$name].settings.parameters.version' "$1/desired.json") || return
+        jq -c --arg name "$name" '.models[$name].request' "$1/desired.json" \
             | api -f -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
                 --data-binary @- "$gateway/remote/inference/v2/models/$name/infer" \
             | jq -e --arg name "$name" --arg version "$version" \
@@ -111,53 +31,81 @@ probe_gateway() {
     done <"$work/models"
 }
 
-start_serving() {
-    compose up -d --no-build --force-recreate worker-a worker-b envoy \
-        && sync_helper probe && wait_for_gateway && probe_gateway
+require_platform() {
+    [[ -s $runtime/platform.json && -L $runtime/committed && -s $runtime/xds/lds.json ]] \
+        || fail "Provision the serving platform with just up first"
+    ((${#workers[@]})) || fail "Set at least one MLServer endpoint in MLSERVER_URLS"
+}
+
+rollout() {
+    local target=$1 source=$2 mode=$3 worker result=0
+
+    point_to "$target" "$runtime/active" || return
+
+    # Demo behaviour
+    # Load and check each worker before exposing routes and retire models after the route change
+    for worker in "${workers[@]}"; do
+        update_worker "$target" "$source" "$worker" || result=1
+        if [[ $result == 1 && $mode != recover ]]; then
+            return 1
+        fi
+    done
+
+    update_gateway "$target" || result=1
+    if [[ $result == 1 && $mode != recover ]]; then
+        return 1
+    fi
+
+    for worker in "${workers[@]}"; do
+        retire_models "$target" "$source" "$worker" || result=1
+    done
+    wait_for_gateway && probe_gateway "$target" || result=1
+    return "$result"
+}
+
+recover_rollout() {
+    local source target
+    [[ -L $runtime/pending ]] || return 0
+    source=$(readlink -f "$runtime/pending") || return
+    target=$(readlink -f "$runtime/committed") || return
+    printf '%s\n' "Restoring the last successful serving snapshot" >&2
+    rollout "$target" "$source" recover && rm -f "$runtime/pending"
 }
 
 apply() {
-    # Demo behaviour
-    # Download and validate before briefly taking the serving tier offline
-    sync_helper stage
-    validate /runtime/staging/envoy.json
-    compose stop envoy worker-a worker-b
-    sync_helper activate
-    if ! start_serving; then
-        compose logs --tail 20 envoy worker-a worker-b >&2
-        fail "Serving readiness failed. Use bin/demo restore to recover the last ready snapshot."
+    local current candidate
+    recover_rollout || fail "Could not recover the interrupted rollout"
+    prune_releases
+    current=$(readlink -f "$runtime/committed")
+    candidate=$(new_release)
+    stage_snapshot "$candidate"
+
+    # Retain the candidate until rollback succeeds so the next apply can retry recovery
+    point_to "$candidate" "$runtime/pending"
+    if ! rollout "$candidate" "$current" live; then
+        if recover_rollout; then
+            prune_releases
+            fail "Apply failed. The last successful serving snapshot was restored."
+        fi
+        fail "Apply failed and recovery could not be verified. Restore service connectivity and retry apply."
     fi
-    sync_helper ready
+    point_to "$candidate" "$runtime/committed"
+    rm -f "$runtime/pending"
+    prune_releases
 }
 
 case "${1:-}" in
-    up)
-        use_temp
-        prepare_secrets
-        compose build sync worker-a envoy
-        compose up -d ministack oidc
-        bootstrap
-        apply
-        ;;
     apply)
         use_temp
+        lock_rollout
+        require_platform
         apply
         ;;
-    restore)
-        use_temp
-        sync_helper has-previous || fail "No previous ready snapshot is available"
-        compose stop envoy worker-a worker-b
-        sync_helper restore
-        start_serving
+    probe)
+        [[ -L $runtime/committed ]] || fail "No applied snapshot is available"
+        for worker in "${workers[@]}"; do
+            update_worker "$runtime/committed" "" "$worker"
+        done
         ;;
-    validate)
-        use_temp
-        prepare_secrets
-        compose build envoy
-        jq '.models["tiny-regressor"] = {}' config/desired.json >"$work/desired.json"
-        publish_issuer demo urn:mlops-demo:local demo-inference "$demo_dir/public.jwks"
-        jq -rf config/gateway.jq "$work/desired.json" >"$work/envoy.json"
-        compose run --rm --no-deps -T -v "$work/envoy.json:/check.json:ro,z" envoy --mode validate -c /check.json
-        ;;
-    *) fail "Usage  bin/demo up|apply|restore|validate" ;;
+    *) fail "Usage  bin/demo apply|probe" ;;
 esac

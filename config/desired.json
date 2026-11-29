@@ -1,23 +1,5 @@
 {
-  "oidc": {
-    "host": "oidc",
-    "port": 8080,
-    "tls": false,
-    "issuer": "http://oidc.localhost:8080/staff",
-    "authorization_endpoint": "http://oidc.localhost:8080/staff/authorize",
-    "token_endpoint": "http://oidc.localhost:8080/staff/token",
-    "jwks_uri": "http://oidc.localhost:8080/staff/jwks",
-    "audience": "demo-inference",
-    "client_id": "demo-staff",
-    "redirect_uri": "https://localhost:8443/staff/callback"
-  },
-  "mlserver": {
-    "parallel_workers": 0,
-    "metrics_port": 8082
-  },
-  "services": {
-    "inference": ["worker-a:8080", "worker-b:8080"]
-  },
   "models": {},
-  "jwt_issuers": {}
+  "jwt_issuers": {},
+  "remote_audience": "demo-inference"
 }

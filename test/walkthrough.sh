@@ -3,7 +3,7 @@ set -euo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/../bin/common.sh"
 
 use_temp
-compose run --rm --no-deps -T sync probe
+bin/demo probe
 api -f "$gateway/ready" >/dev/null
 local_token=$(bin/token local)
 remote_token=$(bin/token remote)

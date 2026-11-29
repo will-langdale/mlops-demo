@@ -1,22 +1,27 @@
 #!/usr/bin/env bash
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." || exit
-demo_dir=scratch/demo
+demo_dir=${DEMO_DIR:-scratch/demo}
 # shellcheck disable=SC2034
-gateway=https://localhost:8443
-issuer=http://oidc.localhost:8080/staff
-bucket=s3://mlops-demo
-
-compose() {
-    docker compose "$@"
-}
+gateway=${GATEWAY_URL:-https://localhost:8443}
+issuer=${OIDC_ISSUER_URL:-http://oidc.localhost:8080/staff}
+bucket=s3://${S3_BUCKET:-mlops-demo}
+s3_endpoint=${S3_ENDPOINT_URL-http://127.0.0.1:4566}
 
 s3() {
+    local -a options=()
+    if [[ -n $s3_endpoint ]]; then
+        options+=(--endpoint-url "$s3_endpoint")
+    fi
+    if [[ -v S3_ENDPOINT_URL ]]; then
+        aws --no-cli-pager "${options[@]}" "$@"
+        return
+    fi
     # Demo support
-    # These credentials and the loopback endpoint are for MiniStack
+    # The default endpoint uses disposable MiniStack credentials
     AWS_ACCESS_KEY_ID=demo AWS_SECRET_ACCESS_KEY=demo AWS_SESSION_TOKEN='' AWS_DEFAULT_REGION=us-east-1 \
         AWS_REQUEST_CHECKSUM_CALCULATION=when_required AWS_RESPONSE_CHECKSUM_VALIDATION=when_required \
-        aws --endpoint-url http://127.0.0.1:4566 --no-cli-pager "$@"
+        aws --no-cli-pager "${options[@]}" "$@"
 }
 
 s3_has_object() {
@@ -31,7 +36,7 @@ fail() {
 
 use_temp() {
     mkdir -p "$demo_dir"
-    work=$(mktemp -d "$PWD/$demo_dir/work.XXXXXXXX")
+    work=$(mktemp -d "$(cd "$demo_dir" && pwd)/work.XXXXXXXX")
     trap 'rm -rf -- "$work"' EXIT
 }
 
@@ -44,12 +49,17 @@ put_desired() {
 }
 
 api() {
-    curl -sS --max-time 8 --cacert "$demo_dir/gateway/localhost.crt" "$@"
+    local ca=${GATEWAY_CA_FILE-"$demo_dir/gateway/localhost.crt"}
+    local -a options=()
+    if [[ -n $ca ]]; then
+        options+=(--cacert "$ca")
+    fi
+    curl -sS --max-time 8 "${options[@]}" "$@"
 }
 
 machine_token() {
-    curl -fsS --max-time 5 --resolve oidc.localhost:8080:127.0.0.1 \
-        -u demo-inference:demo-machine-secret -d grant_type=client_credentials "$issuer/token" \
+    curl -fsS --max-time 5 -u "${OIDC_CLIENT_ID:-demo-inference}:${OIDC_CLIENT_SECRET:-demo-machine-secret}" \
+        -d grant_type=client_credentials "${OIDC_TOKEN_URL:-$issuer/token}" \
         | jq -er .access_token
 }
 

@@ -1,11 +1,11 @@
 name: mlops-demo
 
 # Demo behaviour
-# Both workers serve the same read-only S3 snapshot with separate writable caches
+# Both workers read a local model repository staged from S3 and have separate writable caches
 x-worker: &worker
   image: mlops-demo-mlserver
   build: ./docker/mlserver
-  command: [start, /runtime/current/mlserver]
+  command: [start, /runtime/mlserver]
   read_only: true
   environment:
     HOME: /tmp
@@ -20,27 +20,34 @@ x-worker: &worker
   tmpfs:
     - /tmp:mode=1777
   volumes:
-    - runtime:/runtime:ro
+    - ${RUNTIME_DIR:-./scratch/demo/runtime}:/runtime:ro,z
   networks: [inference]
 
 services:
   # Demo behaviour
-  # Compose service names give the two fixed upstreams stable addresses for the demo
-  worker-a: *worker
-  worker-b: *worker
+  # Service names address the data plane and loopback ports expose the operator APIs
+  worker-a:
+    <<: *worker
+    ports:
+      - "127.0.0.1:18081:8080"
+  worker-b:
+    <<: *worker
+    ports:
+      - "127.0.0.1:18082:8080"
 
   # Demo behaviour
-  # Publish only the authenticated HTTPS listener and keep Envoy administration internal
+  # Publish the authenticated listener and keep the read-only operator endpoint on loopback
   envoy:
     image: mlops-demo-envoy
     build: ./docker/envoy
-    command: [-c, /runtime/current/envoy.json, --concurrency, "1"]
+    command: [-c, /runtime/bootstrap.json, --concurrency, "1"]
     read_only: true
     ports:
       - "8443:8443"
+      - "127.0.0.1:19901:9901"
     volumes:
-      - runtime:/runtime:ro
-      - ./scratch/demo/gateway:/secrets:ro,z
+      - ${RUNTIME_DIR:-./scratch/demo/runtime}:/runtime:ro,z
+      - ${DEMO_DIR:-./scratch/demo}/gateway:/secrets:ro,z
     networks: [demo, inference]
 
   # Demo support
@@ -70,29 +77,9 @@ services:
       demo:
         aliases: [oidc.localhost]
 
-  # Demo support
-  # Download and verify a candidate only when the operator applies changes
-  sync:
-    image: mlops-demo-sync
-    build: ./docker/sync
-    profiles: [tools]
-    environment:
-      AWS_ACCESS_KEY_ID: demo
-      AWS_SECRET_ACCESS_KEY: demo
-      AWS_DEFAULT_REGION: us-east-1
-      AWS_ENDPOINT_URL: http://ministack:4566
-      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
-      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
-      S3_BUCKET: mlops-demo
-    volumes:
-      - runtime:/runtime
-    networks: [demo, inference]
-
 networks:
   demo:
   inference:
-    internal: true
 
 volumes:
-  runtime:
   s3:
