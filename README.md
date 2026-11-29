@@ -4,7 +4,7 @@ Publish versioned models to S3 and apply model and JWT trust changes to a runnin
 
 ## Run the demo
 
-You need Docker with Compose, just, uv, AWS CLI v2, Bash, curl, jq, flock, OpenSSL and xxd.
+You need Docker with Compose, just, uv, AWS CLI v2, Bash, curl, jq, flock, timeout, OpenSSL and xxd.
 
 ```sh
 just up
@@ -19,7 +19,7 @@ The first run builds the small MLflow regressor, downloads the Hugging Face clas
 | `/local`     | JWTs signed locally and verified against configured public keys |
 | `/remote`    | Machine tokens verified against the issuer’s remote JWKS        |
 
-Try staff sign-in with the username `demo-staff`. The demo uses a self-signed certificate. [Open the protected readiness page](https://localhost:8443/staff/inference/v2/models/tiny-regressor/ready)
+Open the protected readiness page in your browser. If prompted, accept the demo’s self-signed certificate for `localhost`. Enter `demo-staff` in the username field, leave the optional claims field empty and select **Sign-in**. The readiness page will show **Signed in as staff** when the model is ready. [Open the protected readiness page](https://localhost:8443/staff/inference/v2/models/tiny-regressor/ready)
 
 Call the regressor with a local JWT. The prediction is `20` and the response includes the model version.
 

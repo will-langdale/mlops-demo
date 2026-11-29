@@ -54,6 +54,7 @@ fetch_huggingface() {
 
 bootstrap() {
     local attempt published
+    printf '%s\n' "Waiting for MiniStack and checking the demo bucket"
     for ((attempt = 0; attempt < 30; attempt++)); do
         if curl -fsS --max-time 2 "$s3_endpoint/_ministack/health" >/dev/null 2>&1; then
             break
@@ -70,7 +71,9 @@ bootstrap() {
         if [[ ! -s models/mlflow/artefacts/tiny-regressor/model/MLmodel ]]; then
             just build-models
         fi
+        printf '%s\n' "Downloading the Hugging Face classifier"
         fetch_huggingface
+        printf '%s\n' "Publishing the demo models and JWT configuration to S3"
         publish_model tiny-regressor 1 models/mlflow/artefacts/tiny-regressor models/mlflow/request.json
         publish_model tiny-classifier 1 "$work/huggingface" examples/huggingface/request.json
         publish_issuer demo urn:mlops-demo:local demo-inference "$demo_dir/public.jwks"
@@ -110,15 +113,23 @@ DEMO_DIR=$(realpath -m "$demo_dir")
 export DEMO_DIR
 case "${1:-}" in
     up)
+        printf '%s\n' "Checking the Docker engine"
+        # A responsive socket can still leave engine requests waiting indefinitely
+        timeout 15s docker version --format '{{.Server.Version}}' >/dev/null \
+            || fail "Docker engine did not respond. Check the container service and Docker context."
         use_temp
         lock_rollout
         prepare_secrets
-        docker compose build worker-a envoy
+        printf '%s\n' "Building the MLServer and Envoy images"
+        COMPOSE_PROGRESS=${COMPOSE_PROGRESS:-plain} docker compose build worker-a envoy
+        printf '%s\n' "Starting MiniStack and the mock identity provider"
         docker compose up -d ministack oidc
         bootstrap
         provision
+        printf '%s\n' "Starting the workers and gateway"
         docker compose up -d --no-build --force-recreate --remove-orphans worker-a worker-b envoy
         exec 9>&-
+        printf '%s\n' "Applying the model and JWT configuration"
         bin/demo apply
         ;;
     down)

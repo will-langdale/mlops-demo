@@ -33,7 +33,30 @@ def model_routes($modes; $models):
         headers:[{name:":method", string_match:{exact:(if $action == "infer" then "POST" else "GET" end)}}]
       },
       route:{cluster:"inference", prefix_rewrite:$path, timeout:"2s"}
-    } + (if $mode == "staff" then {} else without_oauth end)];
+    } as $route |
+    if $action == "ready" then
+      # Demo behaviour
+      # Show browser users that staff sign-in succeeded and the model is ready
+      ($route |
+        .match.headers += [{name:"accept", string_match:{contains:"text/html"}}] |
+        .typed_per_filter_config = {"envoy.filters.http.lua":{
+          "@type":"type.googleapis.com/envoy.extensions.filters.http.lua.v3.LuaPerRoute",
+          name:"staff_ready"
+        }}),
+      $route
+    elif $mode == "staff" then $route
+    else $route + without_oauth end];
+
+# Demo support
+# Use the callback host before setting OAuth cookies, including when the browser starts on the loopback IP
+def staff_host_redirects($oidc; $routes):
+  ($oidc.redirect_uri | split("/")[2] | sub(":443$"; "")) as $authority |
+  [$routes[] |
+    .match.headers += [{name:":authority", string_match:{exact:$authority, ignore_case:true}, invert_match:true}] |
+    del(.route, .direct_response) + without_oauth + {
+      redirect:{https_redirect:true, host_redirect:$authority, response_code:"TEMPORARY_REDIRECT"}
+    }
+  ];
 
 # Demo behaviour
 # Verify API tokens against the configured issuer, audience and public keys
@@ -84,6 +107,31 @@ def oauth($oidc):
     }
   });
 
+# Demo behaviour
+# Add a visible confirmation when MLServer returns an empty readiness success
+def staff_ready_page:
+  http_filter("envoy.filters.http.lua"; "envoy.extensions.filters.http.lua.v3.Lua"; {
+    source_codes:{staff_ready:{inline_string:"
+      function envoy_on_response(response)
+        local headers = response:headers()
+        if headers:get(':status') ~= '200' then return end
+
+        local body = response:body(true)
+        if body:length() ~= 0 then return end
+
+        body:setBytes([[<!doctype html>
+<html lang='en-GB'>
+<meta charset='utf-8'>
+<title>Staff sign-in complete</title>
+<h1>Signed in as staff</h1>
+<p>The model is ready.</p>
+</html>]])
+        headers:replace('content-type', 'text/html')
+        headers:replace('cache-control', 'no-store')
+      end
+    "}}
+  });
+
 # Demo support
 # The two worker addresses and the identity provider are installed at startup
 def bootstrap($oidc):
@@ -122,7 +170,11 @@ def bootstrap($oidc):
 };
 
 def listener($oidc; $desired):
-  (["staff", "remote"] + (if ($desired.jwt_issuers | length) > 0 then ["local"] else [] end)) as $modes |
+  (["remote"] + (if ($desired.jwt_issuers | length) > 0 then ["local"] else [] end)) as $modes |
+  (model_routes(["staff"]; $desired.models) + [
+    {match:{path:"/staff/callback"}, direct_response:{status:404}},
+    {match:{path:"/staff/logout"}, direct_response:{status:404}}
+  ]) as $staff_routes |
   {
     name:"https",
     address:{socket_address:{address:"0.0.0.0", port_value:8443}},
@@ -149,9 +201,7 @@ def listener($oidc; $desired):
             name:"gateway",
             domains:["*"],
             request_headers_to_remove:["authorization", "cookie"],
-            routes:(model_routes($modes; $desired.models) + [
-              {match:{path:"/staff/callback"}, direct_response:{status:404}},
-              {match:{path:"/staff/logout"}, direct_response:{status:404}},
+            routes:(staff_host_redirects($oidc; $staff_routes) + $staff_routes + model_routes($modes; $desired.models) + [
               {match:{path:"/ready"}, direct_response:{status:200}} + without_oauth,
               {match:{prefix:"/"}, direct_response:{status:404}} + without_oauth
             ])
@@ -169,6 +219,7 @@ def listener($oidc; $desired):
           http_filter("envoy.filters.http.buffer"; "envoy.extensions.filters.http.buffer.v3.Buffer"; {max_request_bytes:16384}),
           oauth($oidc),
             jwt($oidc; ($desired.remote_audience // $desired.oidc.audience); $desired.jwt_issuers),
+          staff_ready_page,
           http_filter("envoy.filters.http.router"; "envoy.extensions.filters.http.router.v3.Router"; {})
         ]
       })]
