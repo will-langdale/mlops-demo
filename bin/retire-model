@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
+
+[[ $# == 1 ]] || fail "Usage  bin/retire-model NAME"
+check_id "$1"
+use_temp
+get_desired
+# Demo behaviour
+# Removing the desired model removes its routes and settings at the next apply
+jq -e --arg name "$1" 'select(.models | has($name)) | del(.models[$name])' \
+    "$work/desired.json" >"$work/next.json"
+put_desired "$work/next.json"

@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
+
+# Demo behaviour
+# Issue short-lived tokens with the bootstrap signing key or request a machine token
+case "${1:-local}" in
+    local) sign_token "$demo_dir/signing.key" demo urn:mlops-demo:local demo-inference "$(($(date +%s) + 300))" ;;
+    remote) machine_token ;;
+    *) fail "Usage  bin/token [local|remote]" ;;
+esac

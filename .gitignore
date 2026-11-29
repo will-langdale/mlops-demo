@@ -1,0 +1,6 @@
+# Local plans and temporary investigation
+/scratch/
+/docker/mlserver/.venv/
+
+# AI
+.codex

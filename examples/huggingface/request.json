@@ -1,0 +1,10 @@
+{
+  "inputs": [
+    {
+      "name": "args",
+      "shape": [1],
+      "datatype": "BYTES",
+      "data": ["This is a small demo."]
+    }
+  ]
+}

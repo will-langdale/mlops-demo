@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
+
+[[ $# -ge 2 ]] || fail "Usage  bin/add-service NAME HOST:PORT [HOST:PORT ...]"
+name=$1
+shift
+check_id "$name"
+for address; do
+    [[ $address =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*:([0-9]{1,5})$ ]] || fail "Invalid backend $address"
+    port=${BASH_REMATCH[1]}
+    ((10#$port > 0 && 10#$port <= 65535)) || fail "Invalid port $port"
+done
+use_temp
+get_desired
+# Demo behaviour
+# Register existing HTTP backends under the same protected inference prefixes
+jq -n --arg name "$name" --slurpfile desired "$work/desired.json" \
+    '$desired[0] | .services[$name] = $ARGS.positional' --args "$@" >"$work/next.json"
+put_desired "$work/next.json"

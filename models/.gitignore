@@ -1,0 +1,4 @@
+# Isolated build environments and generated demo artefacts
+**/.venv/
+**/__pycache__/
+**/artefacts/

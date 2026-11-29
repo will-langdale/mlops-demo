@@ -1,0 +1,98 @@
+name: mlops-demo
+
+# Demo behaviour
+# Both workers serve the same read-only S3 snapshot with separate writable caches
+x-worker: &worker
+  image: mlops-demo-mlserver
+  build: ./docker/mlserver
+  command: [start, /runtime/current/mlserver]
+  read_only: true
+  environment:
+    HOME: /tmp
+    XDG_CACHE_HOME: /tmp/cache
+    HF_HOME: /tmp/huggingface
+    HF_HUB_OFFLINE: "1"
+    TRANSFORMERS_OFFLINE: "1"
+    MLFLOW_TRACKING_URI: file:///tmp/mlruns
+    OMP_NUM_THREADS: "1"
+    OPENBLAS_NUM_THREADS: "1"
+    TF_CPP_MIN_LOG_LEVEL: "2"
+  tmpfs:
+    - /tmp:mode=1777
+  volumes:
+    - runtime:/runtime:ro
+  networks: [inference]
+
+services:
+  # Demo behaviour
+  # Compose service names give the two fixed upstreams stable addresses for the demo
+  worker-a: *worker
+  worker-b: *worker
+
+  # Demo behaviour
+  # Publish only the authenticated HTTPS listener and keep Envoy administration internal
+  envoy:
+    image: mlops-demo-envoy
+    build: ./docker/envoy
+    command: [-c, /runtime/current/envoy.json, --concurrency, "1"]
+    read_only: true
+    ports:
+      - "8443:8443"
+    volumes:
+      - runtime:/runtime:ro
+      - ./scratch/demo/gateway:/secrets:ro,z
+    networks: [demo, inference]
+
+  # Demo support
+  # MiniStack emulates S3 locally with disposable credentials and persistent bucket data
+  ministack:
+    image: docker.io/ministackorg/ministack:1.5.45@sha256:fff1ea43e5cfd65726fc76ddcfa1c0cf8ca05048ee00ef6c91a927e22d882e34
+    environment:
+      S3_PERSIST: "1"
+    ports:
+      - "127.0.0.1:4566:4566"
+    volumes:
+      - s3:/tmp/ministack-data/s3
+    networks: [demo]
+
+  # Demo support
+  # Mock sign-in demonstrates the authorisation code flow with synthetic staff identities
+  oidc:
+    image: ghcr.io/navikt/mock-oauth2-server:7.0.2@sha256:95966a61e512c003daa3c884623665c2bbf04f46f85ce97d7ee659384d804202
+    environment:
+      SERVER_PORT: "8080"
+      JSON_CONFIG_PATH: /config/oidc.json
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./config/oidc.json:/config/oidc.json:ro,Z
+    networks:
+      demo:
+        aliases: [oidc.localhost]
+
+  # Demo support
+  # Download and verify a candidate only when the operator applies changes
+  sync:
+    image: mlops-demo-sync
+    build: ./docker/sync
+    profiles: [tools]
+    environment:
+      AWS_ACCESS_KEY_ID: demo
+      AWS_SECRET_ACCESS_KEY: demo
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_ENDPOINT_URL: http://ministack:4566
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      S3_BUCKET: mlops-demo
+    volumes:
+      - runtime:/runtime
+    networks: [demo, inference]
+
+networks:
+  demo:
+  inference:
+    internal: true
+
+volumes:
+  runtime:
+  s3:

@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
+
+[[ $# == 4 ]] || fail "Usage  bin/add-model NAME VERSION BUNDLE REQUEST"
+use_temp
+get_desired
+publish_model "$@"
+put_desired "$work/desired.json"

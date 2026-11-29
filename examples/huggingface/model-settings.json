@@ -1,0 +1,15 @@
+{
+  "name": "tiny-classifier",
+  "implementation": "mlserver_huggingface.HuggingFaceRuntime",
+  "parameters": {
+    "extra": {
+      "task": "text-classification",
+      "framework": "pt",
+      "device": -1,
+      "model_kwargs": {
+        "use_safetensors": true,
+        "local_files_only": true
+      }
+    }
+  }
+}
