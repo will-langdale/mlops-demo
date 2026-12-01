@@ -11,3 +11,10 @@
 - Use MiniStack for local S3 emulation.
 - Comment demo behaviour and supporting infrastructure where they are defined, including local shortcuts.
 - Put plans and temporary notes in the Git-ignored [scratch directory](./scratch/).
+
+## README voice and scope
+
+- Write for someone at their terminal who wants to run the demo and see what it does. Open with what the demo lets them do, then give them the prerequisites and commands to get started.
+- Speak directly to the reader in plain, matter-of-fact language. Pair copyable commands and browser steps with what the reader should see, such as a prediction, a model version or a sign-in message.
+- Follow the order of the experience. Get the demo running, show how to change what is live, then briefly explain how the components work together.
+- Spell out local shortcuts and side effects when they affect the walkthrough, such as accepting the self-signed certificate or keeping S3 data after shutdown. Link to the relevant script or configuration for implementation detail.
