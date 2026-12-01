@@ -34,46 +34,40 @@ wait_for() {
     curl -fs --retry 90 --retry-all-errors --retry-delay 1 --retry-max-time 90 --max-time 2 "$@" >/dev/null
 }
 
-seed() {
+seed_s3() {
     wait_for http://127.0.0.1:4566/_ministack/health || fail "MiniStack did not become ready"
-    if bin/ministack s3api head-object --bucket "${bucket#s3://}" --key serving/envoy.yaml >/dev/null 2>&1; then
-        return
-    fi
     bin/ministack s3api head-bucket --bucket "${bucket#s3://}" 2>/dev/null || bin/ministack s3 mb "$bucket"
-
-    # Publish the tiny offline fixtures with the same native MLServer layout used for later uploads
-    if [[ ! -s models/mlflow/artefacts/tiny-regressor/model/MLmodel ]]; then
-        just build-models
+    # Seed the demo verification key on first run and preserve existing local users
+    if ! bin/ministack s3api head-object --bucket "${bucket#s3://}" --key "${jwks_uri#"$bucket/"}" >/dev/null 2>&1; then
+        public_jwk "$demo_dir/signing.key" demo | jq '{keys:[.]}' >"$work/jwks.json"
+        bin/ministack s3 cp "$work/jwks.json" "$jwks_uri" --only-show-errors
     fi
-    mkdir "$work/tiny-classifier"
-    cp examples/huggingface/model-settings.json "$work/tiny-classifier/"
-    local snapshot=https://huggingface.co/peft-internal-testing/tiny-random-BertForSequenceClassification/resolve/325bf1727142e5f4216ca8e3eef68752321979ac
-    local file
-    for file in config.json model.safetensors special_tokens_map.json tokenizer.json tokenizer_config.json vocab.txt; do
-        curl -fsSL --retry 2 --max-time 60 "$snapshot/$file" -o "$work/tiny-classifier/$file"
-    done
-    public_jwk "$demo_dir/signing.key" demo | jq '{keys:[.]}' >"$work/jwks.json"
-    upload_model tiny-regressor 1 models/mlflow/artefacts/tiny-regressor
-    upload_model tiny-classifier 1 "$work/tiny-classifier"
-    enable_model tiny-regressor 1
-    enable_model tiny-classifier 1
-    bin/ministack s3 cp config/mlserver.json "$serving/mlserver/settings.json" --only-show-errors
-    bin/ministack s3 cp "$work/jwks.json" "$serving/jwks.json" --only-show-errors
-    # Upload Envoy's configuration last so interrupted seeding can be retried
-    bin/ministack s3 cp config/envoy.yaml "$serving/envoy.yaml" --only-show-errors
 }
 
-restart() {
-    # Copy the S3 tree unchanged before stopping the serving containers
-    bin/ministack s3 cp "$serving/" "$work/serving/" --recursive --only-show-errors
-    [[ -s $work/serving/envoy.yaml && -s $work/serving/jwks.json && -s $work/serving/mlserver/settings.json ]] \
-        || fail "Missing serving files in $serving"
-    docker compose stop envoy mlserver
-    rm -rf -- "$demo_dir/serving"
-    mv "$work/serving" "$demo_dir/serving"
-    docker compose up -d --no-build --force-recreate --remove-orphans mlserver envoy
+seed_models() {
+    local name versions version bundle
+    wait_for "$mlflow/health" || fail "MLflow did not become ready. Check docker compose logs mlflow."
+    for name in tiny-regressor tiny-classifier; do
+        versions=$(mlflow_api mlflow/model-versions/search -G --data-urlencode "filter=name = '$name'" \
+            --data-urlencode max_results=1)
+        if jq -e '.model_versions[0]' <<<"$versions" >/dev/null; then
+            continue
+        fi
+        bundle=models/mlflow/artefacts/$name/model
+        [[ -s $bundle/MLmodel ]] || just build-models
+        version=$(upload_model "$name" "$bundle")
+        set_production_alias "$name" "$version"
+    done
+}
+
+fetch_jwks() {
+    mkdir -p "$demo_dir/serving"
+    bin/ministack s3 cp "$jwks_uri" "$demo_dir/serving/jwks.json" --only-show-errors
+}
+
+wait_for_gateway() {
     wait_for --cacert "$demo_dir/gateway/localhost.crt" "$gateway/ready" \
-        || fail "Inference did not become ready. Check docker compose logs mlserver envoy."
+        || fail "Inference did not become ready. Check docker compose logs."
     printf '%s\n' "Inference is ready at $gateway"
 }
 
@@ -82,14 +76,20 @@ case "${1:-}" in
     up)
         use_temp
         prepare_secrets
-        docker compose up -d ministack oidc
-        docker compose build mlserver envoy
-        seed
-        restart
+        docker compose up -d --build ministack oidc mlflow
+        seed_s3
+        seed_models
+        fetch_jwks
+        docker compose build mlserver model-sync envoy
+        docker compose up -d --no-build mlserver model-sync mlserver-2 model-sync-2
+        docker compose up -d --no-build --force-recreate envoy
+        wait_for_gateway
         ;;
     restart)
-        use_temp
-        restart
+        fetch_jwks
+        # In this demo Envoy reads local verification keys on startup
+        docker compose up -d --no-build --no-deps --force-recreate envoy
+        wait_for_gateway
         ;;
     down) docker compose down --remove-orphans ;;
     *) fail "Usage  bin/platform up|restart|down" ;;

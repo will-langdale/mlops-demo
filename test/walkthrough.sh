@@ -39,9 +39,8 @@ infer "/remote$regressor/infer" "$request" -H "Authorization: Bearer $remote_tok
 infer "/remote$classifier/infer" examples/huggingface/request.json -H "Authorization: Bearer $remote_token" \
     | jq -e --slurpfile expected examples/huggingface/expected.json '
         .model_name == "tiny-classifier" and
-        (.outputs[0].data[0] | fromjson |
-            .label == $expected[0].label and
-            (.score - $expected[0].score | fabs < 0.0001))
+        any(.outputs[]; .name == "label" and .data == [$expected[0].label]) and
+        any(.outputs[]; .name == "score" and (.data[0] - $expected[0].score | fabs < 0.0001))
     ' >/dev/null
 
 # Demo behaviour

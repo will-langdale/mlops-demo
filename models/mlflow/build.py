@@ -1,4 +1,4 @@
-"""Build and check a tiny demo artefact without a tracking service."""
+"""Build and check the demo models without a tracking service."""
 
 import json
 import shutil
@@ -6,9 +6,12 @@ from pathlib import Path
 
 import mlflow.pyfunc
 import mlflow.sklearn
+import mlflow.transformers
 import numpy as np
+import pandas as pd
 from mlflow.models import infer_signature
 from sklearn.tree import DecisionTreeRegressor
+from transformers import pipeline
 
 
 root = Path(__file__).resolve().parent
@@ -40,16 +43,41 @@ mlflow.sklearn.save_model(
     ],
 )
 
-# Relative paths let MLServer load the bundle staged from S3.
-settings = {
-    "name": "tiny-regressor",
-    "implementation": "mlserver_mlflow.MLflowRuntime",
-    "parameters": {"uri": "./model", "version": "1"},
-}
-(bundle / "model-settings.json").write_text(json.dumps(settings, indent=2) + "\n")
-
 # Exercise the same pyfunc flavour loaded by the MLServer MLflow runtime.
 reloaded = mlflow.pyfunc.load_model(str(model_path))
 np.testing.assert_array_equal(reloaded.predict(example), np.array([20.0]))
 print("Built and reloaded tiny-regressor with expected prediction 20.0")
-print(bundle)
+
+# Package the pinned Hugging Face weights and tokenizer for offline inference.
+snapshot = bundle.parent / "huggingface-snapshot"
+classifier_path = bundle.parent / "tiny-classifier" / "model"
+if classifier_path.exists():
+    shutil.rmtree(classifier_path)
+classifier = pipeline(
+    "text-classification",
+    model=str(snapshot),
+    tokenizer=str(snapshot),
+    framework="pt",
+    device=-1,
+    model_kwargs={"use_safetensors": True},
+)
+request = json.loads((root / "../../examples/huggingface/request.json").read_text())
+expected = json.loads((root / "../../examples/huggingface/expected.json").read_text())
+example = pd.DataFrame({"text": request["inputs"][0]["data"]})
+mlflow.transformers.save_model(
+    classifier,
+    str(classifier_path),
+    input_example=example,
+    save_pretrained=True,
+    pip_requirements=[
+        "mlflow-skinny==2.22.2",
+        "pandas==2.2.3",
+        "torch==2.7.1",
+        "transformers==4.41.2",
+    ],
+)
+reloaded = mlflow.pyfunc.load_model(str(classifier_path))
+prediction = reloaded.predict(example).iloc[0]
+np.testing.assert_equal(prediction["label"], expected["label"])
+np.testing.assert_allclose(prediction["score"], expected["score"], atol=0.0001)
+print("Built and reloaded tiny-classifier with expected label and score")

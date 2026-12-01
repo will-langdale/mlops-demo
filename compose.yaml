@@ -2,12 +2,11 @@ name: mlops-demo
 
 services:
   # Demo behaviour
-  # Two replicas stand in for ECS tasks added under load and load the same S3 models at startup
-  mlserver:
+  # Two MLServer and sidecar pairs stand in for the running ECS tasks
+  mlserver: &mlserver
     image: mlops-demo-mlserver
     build: ./docker/mlserver
-    scale: 2
-    command: [start, /runtime/mlserver]
+    command: [start, /runtime]
     read_only: true
     environment:
       HOME: /tmp
@@ -15,19 +14,72 @@ services:
       HF_HOME: /tmp/huggingface
       HF_HUB_OFFLINE: "1"
       TRANSFORMERS_OFFLINE: "1"
-      MLFLOW_TRACKING_URI: file:///tmp/mlruns
+      MLFLOW_TRACKING_URI: http://mlflow:5000
       OMP_NUM_THREADS: "1"
       OPENBLAS_NUM_THREADS: "1"
-      TF_CPP_MIN_LOG_LEVEL: "2"
     tmpfs:
       - /tmp:mode=1777
     volumes:
-      - ${DEMO_DIR:-./scratch/demo}/serving:/runtime:ro,z
-    # Keep the model APIs reachable only from Envoy
-    networks: [inference]
+      - ./config/mlserver.json:/runtime/settings.json:ro,z
+      - models:/runtime/models:ro
+    networks:
+      inference:
+        aliases: [inference-task]
+
+  # Share the task network for localhost calls and give only the sidecar repository write access
+  model-sync: &model-sync
+    image: mlops-demo-model-sync
+    build: ./docker/model-sync
+    network_mode: service:mlserver
+    read_only: true
+    init: true
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+    tmpfs:
+      - /tmp:mode=1777
+    volumes:
+      - models:/runtime/models
+
+  mlserver-2:
+    <<: *mlserver
+    volumes:
+      - ./config/mlserver.json:/runtime/settings.json:ro,z
+      - models-2:/runtime/models:ro
+
+  model-sync-2:
+    <<: *model-sync
+    network_mode: service:mlserver-2
+    volumes:
+      - models-2:/runtime/models
+
+  # The local operator opens the registry UI on loopback and MLflow proxies S3 transfers
+  mlflow:
+    image: mlops-demo-mlflow
+    build: ./docker/mlflow
+    read_only: true
+    command:
+      - --host=0.0.0.0
+      - --allowed-hosts=localhost:*,127.0.0.1:*,mlflow:5000
+      - --backend-store-uri=sqlite:////var/lib/mlflow/mlflow.db
+      - --artifacts-destination=s3://${S3_BUCKET:-mlops-demo}/mlflow
+      - --workers=1
+    environment:
+      MLFLOW_S3_ENDPOINT_URL: http://ministack:4566
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: demo
+      AWS_SECRET_ACCESS_KEY: demo
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+    ports:
+      - "127.0.0.1:5000:5000"
+    tmpfs:
+      - /tmp:mode=1777
+    volumes:
+      - registry:/var/lib/mlflow
+    networks: [demo, inference]
 
   # Demo behaviour
-  # Envoy reads the routes and access settings at startup
+  # Envoy reads the checked-in routes and the local copy of the S3 key set at startup
   envoy:
     image: mlops-demo-envoy
     build: ./docker/envoy
@@ -36,7 +88,7 @@ services:
     ports:
       - "8443:8443"
     volumes:
-      - ${DEMO_DIR:-./scratch/demo}/serving/envoy.yaml:/runtime/envoy.yaml:ro,z
+      - ./config/envoy.yaml:/runtime/envoy.yaml:ro,z
       - ${DEMO_DIR:-./scratch/demo}/serving/jwks.json:/runtime/jwks.json:ro,z
       - ${DEMO_DIR:-./scratch/demo}/gateway:/secrets:ro,z
     networks: [demo, inference]
@@ -74,3 +126,6 @@ networks:
 
 volumes:
   s3:
+  registry:
+  models:
+  models-2:

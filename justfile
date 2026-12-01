@@ -1,34 +1,26 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 set positional-arguments
 
-shell_files := "bin/* test/*.sh"
+shell_files := "bin/* docker/model-sync/*.sh test/*.sh"
 formatted_files := "README.md AGENTS.md compose.yaml config/*.yaml config/*.json examples/*/*.json models/mlflow/*.json models/mlflow/README.md test/fixtures/*.json"
 
-# Build the small MLflow fixture in its own uv environment
+# Build both MLflow fixtures in their isolated uv environment
 build-models:
-    uv run --locked --project models/mlflow models/mlflow/build.py
+    bin/build-models
 
 # Build, bootstrap and start the demo
 up:
     bin/platform up
 
-# Upload a model version to S3
-upload-model name version bundle:
+# Upload a bundle and register its next version in MLflow
+upload-model name bundle:
     bin/model upload "$@"
-
-# Select a model version for the next restart
-enable-model name version:
-    bin/model enable "$@"
-
-# Remove a model from serving on the next restart
-retire-model name:
-    bin/model retire "$@"
 
 # Give a local JWT user access on the next restart
 add-user name:
     bin/add-user "$@"
 
-# Copy the serving files from S3 and recreate Envoy and the MLServer replicas
+# Load the local verification keys from S3 and recreate Envoy
 restart:
     bin/platform restart
 
@@ -36,7 +28,7 @@ restart:
 test:
     test/walkthrough.sh
 
-# Exercise model and access changes across restarts
+# Exercise live model and access changes
 test-lifecycle:
     test/lifecycle.sh
 
@@ -54,6 +46,6 @@ check:
     bunx prettier@3.6.2 --check {{ formatted_files }}
     docker compose config --quiet
 
-# Stop the demo and retain its S3 data
+# Stop the demo and retain the registry and S3 data
 down:
     bin/platform down

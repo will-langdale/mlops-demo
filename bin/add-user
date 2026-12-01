@@ -8,7 +8,7 @@ check_name "$1"
 lock_demo
 use_temp
 key="$demo_dir/users/$1.key"
-bin/ministack s3 cp "$serving/jwks.json" "$work/jwks.json" --only-show-errors
+bin/ministack s3 cp "$jwks_uri" "$work/jwks.json" --only-show-errors
 
 # Each local JWT user gets a private signing key on the host
 if [[ ! -s $key ]]; then
@@ -26,5 +26,5 @@ jq --argjson key "$jwk" '
     elif any(.keys[]; .kid == $key.kid) then .
     else .keys += [$key] end
 ' "$work/jwks.json" >"$work/next.json"
-bin/ministack s3 cp "$work/next.json" "$serving/jwks.json" --only-show-errors
+bin/ministack s3 cp "$work/next.json" "$jwks_uri" --only-show-errors
 printf 'Added %s for the next restart. Sign a token with bin/token local %s\n' "$1" "$1"

@@ -1,8 +1,6 @@
 # MLOps demo
 
-Upload model bundles and access settings to S3, restart the serving containers and call the models through an authenticated gateway.
-
-> **This version assumes ECS restarts Envoy and every MLServer task after a model or access configuration change.** Docker Compose recreates Envoy and both MLServer replicas locally. Expect a brief interruption to inference.
+Upload models to MLflow, promote them on two running replicas and call them through an authenticated gateway.
 
 ## Run the demo
 
@@ -13,9 +11,7 @@ just up
 just test
 ```
 
-The first run builds the small MLflow regressor, downloads the Hugging Face classifier and seeds MiniStack. The walkthrough checks both models and three authentication paths.
-
-Run `docker compose ps mlserver` to see the two replicas. After `just test`, run `docker compose logs mlserver` to see requests served by both replicas.
+The first run packages a small scikit-learn regressor and a Hugging Face classifier, then registers and promotes both in MLflow. `just up` starts both serving replicas. The walkthrough checks both predictions and all three ways to sign in.
 
 | Route prefix | What it demonstrates                                            |
 | ------------ | --------------------------------------------------------------- |
@@ -35,32 +31,41 @@ curl --fail-with-body --cacert scratch/demo/gateway/localhost.crt \
   https://localhost:8443/local/inference/v2/models/tiny-regressor/infer
 ```
 
-## Change what is live
+## Promote a model while inference is running
 
-Upload version 2 of the regressor and select it for serving. Add a local JWT user, then restart once to apply both changes.
+Upload the classifier under a new name. Use the directory containing `MLmodel`. MLflow assigns a version number and the command prints a link to it.
 
 ```sh
-just upload-model tiny-regressor 2 models/mlflow/artefacts/tiny-regressor
-just enable-model tiny-regressor 2
+just upload-model live-classifier models/mlflow/artefacts/tiny-classifier/model
+```
+
+Open that link and add the alias `production` to the version. In a few seconds `docker compose logs model-sync model-sync-2` shows both replicas loading `live-classifier`. Send the classifier request to see the model version, label and score. Before promotion this request returns HTTP 404. [Open MLflow](http://localhost:5000)
+
+```sh
+curl --fail-with-body --cacert scratch/demo/gateway/localhost.crt \
+  -H "Authorization: Bearer $(bin/token local)" \
+  -H 'Content-Type: application/json' \
+  --data-binary @examples/huggingface/request.json \
+  https://localhost:8443/local/inference/v2/models/live-classifier/infer
+```
+
+To promote a newer version or roll back, move the `production` alias to the version you want in MLflow. Each replica applies the change on its next poll.
+
+When you are done, remove the `production` alias in MLflow. The classifier request returns HTTP 404 again after both replicas catch up. Its versions stay in the registry.
+
+## Give another local user access
+
+```sh
 just add-user alice
 just restart
 ```
 
-Repeat the inference request to see version 2. Use `bin/token local alice` in that request to authenticate as the new user. The demo keeps Alice’s signing key in `scratch/demo/users/` and publishes her public verification key to S3. Staff sign-in and remote machine tokens use the mock identity provider.
+Use `bin/token local alice` in an inference request to authenticate as Alice. The demo keeps Alice’s signing key in `scratch/demo/users/` and publishes her public verification key to S3. `just restart` fetches the updated key set and recreates Envoy.
 
-Use a new version when you change a bundle’s artefacts. To add a model, pass its name and the folder containing its `model-settings.json` and artefacts to `just upload-model`, then enable it and restart.
-
-To retire the regressor, run the following commands. The same inference request now returns HTTP 404. You can enable any uploaded version again.
-
-```sh
-just retire-model tiny-regressor
-just restart
-```
-
-Run `just test-lifecycle` to check upload, enablement, user access and retirement across restarts. Use `just down` to stop the demo and keep the S3 data. If you have models from an earlier version of the demo, use `just upload-model` for each version you want to re-enable.
+Run `just test-lifecycle` to check live rollouts on both replicas and access changes. Use `just down` to stop the demo and retain the MLflow registry and S3 data.
 
 ## How it works
 
-Compose runs two replicas of the `mlserver` service to represent ECS tasks after scaling out under load. On the private inference network, Compose DNS resolves `mlserver` to both replicas. Envoy uses that name to find the replicas and sends authenticated requests to them in round-robin order. [Compose configuration](compose.yaml)
+Each MLServer and sidecar pair represents an ECS task. The sidecar polls the MLflow registry, writes a small settings file for each selected version and calls its local MLServer. MLServer fetches both types of model through its native MLflow runtime. Envoy uses Compose DNS and the sidecar readiness check to route authenticated requests to the replicas in round-robin order. [Compose configuration](compose.yaml) · [Sidecar script](docker/model-sync/sync.sh)
 
-The operator commands use the AWS CLI to write to MiniStack. Upload stores a version for later use. Enable copies that version into the serving directory and publishes its MLServer settings. Locally, `just restart` copies the serving directory from S3 before recreating Envoy and the two replicas. [Model script](bin/model) · [Restart script](bin/platform)
+The MLflow UI is available on loopback for local operators. MLflow stores registry metadata in SQLite and proxies artefacts to MiniStack. Compose mounts the checked-in configuration read-only. The AWS CLI creates the demo bucket and transfers the local JWT verification keys. [Model script](bin/model) · [Platform script](bin/platform)

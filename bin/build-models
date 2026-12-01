@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
+
+# Cache the pinned weights and tokenizer so rebuilding works offline
+snapshot=https://huggingface.co/peft-internal-testing/tiny-random-BertForSequenceClassification/resolve/325bf1727142e5f4216ca8e3eef68752321979ac
+destination=models/mlflow/artefacts/huggingface-snapshot
+mkdir -p "$destination"
+for file in config.json model.safetensors special_tokens_map.json tokenizer.json tokenizer_config.json vocab.txt; do
+    if [[ ! -s $destination/$file ]]; then
+        curl -fsSL --retry 2 --max-time 60 "$snapshot/$file" -o "$destination/$file.next"
+        mv "$destination/$file.next" "$destination/$file"
+    fi
+done
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 uv run --locked --project models/mlflow models/mlflow/build.py

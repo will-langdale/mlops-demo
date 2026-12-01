@@ -6,9 +6,11 @@ demo_dir=${DEMO_DIR:-scratch/demo}
 gateway=https://localhost:8443
 issuer=http://oidc.localhost:8080/staff
 # shellcheck disable=SC2034
+mlflow=http://localhost:5000
+# shellcheck disable=SC2034
 bucket=s3://${S3_BUCKET:-mlops-demo}
 # shellcheck disable=SC2034
-serving=$bucket/serving
+jwks_uri=$bucket/serving/jwks.json
 
 fail() {
     printf '%s\n' "$*" >&2

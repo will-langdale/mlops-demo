@@ -15,8 +15,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 FROM base
 # Demo behaviour
-# Both runtimes are installed here and model bundles are mounted from the S3 snapshot
+# MLflow loads registered model artefacts and the sidecar writes the repository settings
 COPY --from=build /opt/deps /opt/deps
+RUN install -d -o 65532 -g 65532 /runtime/models
 ENV PYTHONDONTWRITEBYTECODE=1
 USER 65532:65532
 ENTRYPOINT ["/opt/deps/bin/mlserver"]
