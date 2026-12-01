@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Use the AWS CLI with disposable credentials for the local S3 emulator
+AWS_ACCESS_KEY_ID=demo AWS_SECRET_ACCESS_KEY=demo AWS_SESSION_TOKEN='' AWS_DEFAULT_REGION=us-east-1 \
+    AWS_REQUEST_CHECKSUM_CALCULATION=when_required AWS_RESPONSE_CHECKSUM_VALIDATION=when_required \
+    exec aws --endpoint-url http://127.0.0.1:4566 --no-cli-pager "$@"

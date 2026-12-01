@@ -1,144 +1,64 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/../bin/common.sh"
-source "$(dirname -- "${BASH_SOURCE[0]}")/../bin/release.sh"
 
 use_temp
-get_desired
-jq -e '
-    .models["tiny-regressor"].settings.parameters.version == "1" and
-    .models["tiny-classifier"].settings.parameters.version == "1"
-' "$work/desired.json" >/dev/null || fail "Start with the default demo configuration"
-cache=
+name=lifecycle-$$
+jwks=$serving/jwks.json
+bin/ministack s3 cp "$jwks" "$work/jwks.json" --only-show-errors
+
 cleanup() {
-    local result=$?
-    set +e
-    if [[ -n $cache && -d $work/cached-bundle && ! -d $cache ]]; then
-        mv "$work/cached-bundle" "$cache"
-    fi
-    if ((result != 0)); then
-        put_desired "$work/desired.json" && bin/demo apply
-    fi
+    bin/ministack s3 cp "$work/jwks.json" "$jwks" --only-show-errors \
+        && just retire-model "$name" \
+        && bin/ministack s3 rm "$bucket/bundles/$name/" --recursive --only-show-errors \
+        && bin/platform restart || return
     rm -rf -- "$work"
-    exit "$result"
+    rm -f -- "$demo_dir/users/$name.key"
 }
 trap cleanup EXIT
 
-# Demo behaviour
-# Exercise live updates with the container engine unavailable
-mkdir "$work/commands"
-cat >"$work/commands/docker" <<'EOF'
-#!/bin/sh
-echo "Live lifecycle commands must run without Docker" >&2
-touch "$DOCKER_CALL_LOG"
-exit 1
-EOF
-chmod +x "$work/commands/docker"
-ln -s docker "$work/commands/docker-compose"
-export DOCKER_CALL_LOG="$work/docker-called"
-export PATH="$work/commands:$PATH"
-
-request=models/mlflow/request.json
-model=/v2/models/tiny-regressor
-token=$(bin/token local)
-extra_token=$(sign_token "$demo_dir/signing.key" demo urn:mlops-demo:lifecycle demo-lifecycle "$(($(date +%s) + 300))")
-
-status() {
-    local expected=$1 actual
-    shift
-    actual=$(api -o "$work/response" -w '%{http_code}' -H 'Content-Type: application/json' \
-        --data-binary "@$request" "$@" "$gateway/local/inference$model/infer")
-    if [[ $actual != "$expected" ]]; then
-        cat "$work/response" >&2
-        fail "Expected HTTP $expected but received $actual"
-    fi
+infer() {
+    local model=$1 token=$2
+    shift 2
+    api -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+        --data-binary @models/mlflow/request.json "$@" "$gateway/local/inference/v2/models/$model/infer"
 }
 
-authenticated_status() {
-    status "$1" -H "Authorization: Bearer $token"
-}
-
-expect_worker_version() {
-    local worker actual
-    for worker in "${workers[@]}"; do
-        actual=$(curl -sS --max-time 3 -o /dev/null -w '%{http_code}' "$worker$model/versions/$1/ready")
-        [[ $actual == "$2" ]] || fail "$worker version $1 returned HTTP $actual"
-    done
-}
-
-# Demo behaviour
-# A new model version and JWT issuer become visible only after apply
-mkdir "$work/bundle"
-s3 s3 cp "$bucket/models/tiny-regressor/1/" "$work/bundle/" --recursive --exclude SHA256SUMS --only-show-errors
-jq '.models["tiny-regressor"].settings' "$work/desired.json" >"$work/bundle/model-settings.json"
-bin/add-model tiny-regressor 2 "$work/bundle" "$request"
-bin/add-jwt-issuer lifecycle urn:mlops-demo:lifecycle demo-lifecycle "$demo_dir/public.jwks"
-status 401 -H "Authorization: Bearer $extra_token"
-expect_worker_version 2 404
-bin/demo apply
-status 401
-status 200 -H "Authorization: Bearer $extra_token"
-authenticated_status 200
-jq -e '.model_version == "2" and .outputs[0].data == [20]' "$work/response" >/dev/null
-expect_worker_version 2 200
-expect_worker_version 1 404
-
-# Demo behaviour
-# Retirement removes the route and both worker registrations while preserving S3 artefacts
-bin/retire-model tiny-regressor
-authenticated_status 200
-bin/demo apply
-authenticated_status 404
-expect_worker_version 2 404
-s3 s3api head-object --bucket "${bucket#s3://}" --key models/tiny-regressor/2/SHA256SUMS >/dev/null
-s3 s3 cp "$bucket/config/desired.json" "$work/retired.json" --only-show-errors
-
-# Demo behaviour
-# An incomplete snapshot must leave the running containers in place
-jq '.models["tiny-regressor"].settings.parameters.version = "missing"' "$work/desired.json" >"$work/broken.json"
-put_desired "$work/broken.json"
-if bin/demo apply; then
-    fail "An incomplete S3 snapshot was accepted"
+bundle=models/mlflow/artefacts/tiny-regressor
+if [[ ! -s $bundle/model-settings.json ]]; then
+    just build-models
 fi
-authenticated_status 404
+cp -R "$bundle" "$work/model"
+jq --arg name "$name" '.name = $name' "$bundle/model-settings.json" >"$work/model/model-settings.json"
 
-# Demo behaviour
-# A load failure restores the last successful snapshot
-bin_model=missing.InvalidRuntime
-jq --arg implementation "$bin_model" '.models["tiny-classifier"].settings.implementation = $implementation' \
-    "$work/retired.json" >"$work/broken.json"
-put_desired "$work/broken.json"
-if bin/demo apply; then
-    fail "An invalid runtime started successfully"
+# Upload a bundle for later use, then select it and add a user before restarting
+just upload-model "$name" 2 "$work/model"
+if bin/ministack s3api head-object --bucket "${bucket#s3://}" --key "serving/mlserver/$name/model-settings.json" >/dev/null 2>&1; then
+    fail "Upload enabled the model"
 fi
-authenticated_status 404
+just enable-model "$name" 2
+just add-user "$name"
+old_token=$(bin/token local)
+new_token=$(bin/token local "$name")
+[[ $(infer "$name" "$old_token" -o /dev/null -w '%{http_code}') == 404 ]]
+[[ $(infer tiny-regressor "$new_token" -o /dev/null -w '%{http_code}') == 401 ]]
 
-# Demo behaviour
-# A failure after both workers load a model and Envoy changes trust rolls back both
-jq --slurpfile original "$work/desired.json" '
-    .models["tiny-regressor"] = $original[0].models["tiny-regressor"]
-    | .remote_audience = "invalid-rollout-audience"
-' "$work/retired.json" >"$work/broken.json"
-put_desired "$work/broken.json"
-if bin/demo apply; then
-    fail "The gateway accepted an invalid token audience"
-fi
-expect_worker_version 1 404
-authenticated_status 404
-api -f -H "Authorization: Bearer $(bin/token remote)" -H 'Content-Type: application/json' \
-    --data-binary @examples/huggingface/request.json \
-    "$gateway/remote/inference/v2/models/tiny-classifier/infer" >/dev/null
+# Restart all three containers and check the selected version and new credentials
+before=$(docker compose ps -q envoy mlserver | sort)
+bin/platform restart
+after=$(docker compose ps -q envoy mlserver | sort)
+[[ $(wc -l <<<"$before") == 3 && $(wc -l <<<"$after") == 3 && -z $(comm -12 <(printf '%s\n' "$before") <(printf '%s\n' "$after")) ]] \
+    || fail "Expected Envoy and both MLServer replicas to be replaced"
+infer "$name" "$new_token" -f | jq -e '.model_version == "2" and .outputs[0].data == [20]' >/dev/null
+infer "$name" "$old_token" -f >/dev/null
 
-# Demo behaviour
-# Republishing the original desired state restores the model and fetches a missing local bundle
-digest=$(jq -er '.models["tiny-classifier"].manifest_sha256' "$work/desired.json")
-cache="$runtime/bundles/$digest"
-mv "$cache" "$work/cached-bundle"
-put_desired "$work/desired.json"
-bin/demo apply
-[[ -s $cache/config.json ]] || fail "The missing model bundle was not recovered from S3"
-token=$(bin/token local)
-authenticated_status 200
-expect_worker_version 1 200
-[[ ! -e $DOCKER_CALL_LOG ]] || fail "A lifecycle command attempted to use Docker"
-printf '%s\n' 'Live publication, JWT trust, retirement, rollback and S3 recovery passed without Docker commands.'
+# Retirement takes effect at the next restart and leaves the uploaded bundle available
+just retire-model "$name"
+infer "$name" "$new_token" -f >/dev/null
+bin/platform restart
+[[ $(infer "$name" "$new_token" -o /dev/null -w '%{http_code}') == 404 ]]
+bin/ministack s3api head-object --bucket "${bucket#s3://}" --key "bundles/$name/2/model/MLmodel" >/dev/null
+
+cleanup
+trap - EXIT
+printf '%s\n' 'Upload, enablement, user access and retirement passed across restarts.'

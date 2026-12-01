@@ -2,6 +2,8 @@
   "name": "tiny-classifier",
   "implementation": "mlserver_huggingface.HuggingFaceRuntime",
   "parameters": {
+    "uri": "/runtime/mlserver/tiny-classifier",
+    "version": "1",
     "extra": {
       "task": "text-classification",
       "framework": "pt",

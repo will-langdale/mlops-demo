@@ -1,10 +1,12 @@
 # MLOps demo
 
-Publish versioned models to S3 and apply model and JWT trust changes to a running inference gateway.
+Upload model bundles and access settings to S3, restart the serving containers and call the models through an authenticated gateway.
+
+> **This version assumes ECS restarts Envoy and every MLServer task after a model or access configuration change.** Docker Compose recreates Envoy and both MLServer replicas locally. Expect a brief interruption to inference.
 
 ## Run the demo
 
-You need Docker with Compose, just, uv, AWS CLI v2, Bash, curl, jq, flock, timeout, OpenSSL and xxd.
+You need Docker with Compose, just, uv, AWS CLI v2, Bash, curl, jq, flock, OpenSSL and xxd.
 
 ```sh
 just up
@@ -13,13 +15,15 @@ just test
 
 The first run builds the small MLflow regressor, downloads the Hugging Face classifier and seeds MiniStack. The walkthrough checks both models and three authentication paths.
 
+Run `docker compose ps mlserver` to see the two replicas. After `just test`, run `docker compose logs mlserver` to see requests served by both replicas.
+
 | Route prefix | What it demonstrates                                            |
 | ------------ | --------------------------------------------------------------- |
 | `/staff`     | Browser sign-in through a mock identity provider                |
 | `/local`     | JWTs signed locally and verified against configured public keys |
 | `/remote`    | Machine tokens verified against the issuer’s remote JWKS        |
 
-Open the protected readiness page in your browser. If prompted, accept the demo’s self-signed certificate for `localhost`. Enter `demo-staff` in the username field, leave the optional claims field empty and select **Sign-in**. The readiness page will show **Signed in as staff** when the model is ready. [Open the protected readiness page](https://localhost:8443/staff/inference/v2/models/tiny-regressor/ready)
+Open the staff page in your browser. If prompted, accept the demo’s self-signed certificate for `localhost`. Enter `demo-staff` in the username field, leave the optional claims field empty and select **Sign-in**. The page will show **Signed in as staff**. [Open the staff page](https://localhost:8443/staff)
 
 Call the regressor with a local JWT. The prediction is `20` and the response includes the model version.
 
@@ -33,19 +37,30 @@ curl --fail-with-body --cacert scratch/demo/gateway/localhost.crt \
 
 ## Change what is live
 
-Publish version 2, then apply it to both workers.
+Upload version 2 of the regressor and select it for serving. Add a local JWT user, then restart once to apply both changes.
 
 ```sh
-bin/add-model tiny-regressor 2 models/mlflow/artefacts/tiny-regressor models/mlflow/request.json
-just apply
+just upload-model tiny-regressor 2 models/mlflow/artefacts/tiny-regressor
+just enable-model tiny-regressor 2
+just add-user alice
+just restart
 ```
 
-Repeat the inference request to see version 2. Run `bin/retire-model tiny-regressor` and `just apply` to remove its route and unload it from both workers. The artefacts stay in S3. To change local JWT trust, run `bin/add-jwt-issuer NAME ISSUER AUDIENCE JWKS_FILE` followed by `just apply`.
+Repeat the inference request to see version 2. Use `bin/token local alice` in that request to authenticate as the new user. The demo keeps Alice’s signing key in `scratch/demo/users/` and publishes her public verification key to S3. Staff sign-in and remote machine tokens use the mock identity provider.
 
-On a fresh deployment, `just test-lifecycle` demonstrates publication, JWT changes, retirement and rollback. Use `just down` to stop the demo and keep the S3 data.
+Use a new version when you change a bundle’s artefacts. To add a model, pass its name and the folder containing its `model-settings.json` and artefacts to `just upload-model`, then enable it and restart.
+
+To retire the regressor, run the following commands. The same inference request now returns HTTP 404. You can enable any uploaded version again.
+
+```sh
+just retire-model tiny-regressor
+just restart
+```
+
+Run `just test-lifecycle` to check upload, enablement, user access and retirement across restarts. Use `just down` to stop the demo and keep the S3 data. If you have models from an earlier version of the demo, use `just upload-model` for each version you want to re-enable.
 
 ## How it works
 
-Compose starts Envoy, two MLServer workers, MiniStack and the mock identity provider. Envoy terminates HTTPS, checks authentication and load-balances inference across the workers. S3 holds the desired model and JWT configuration and the versioned artefacts. [Compose configuration](compose.yaml) · [Startup settings](config/platform.json)
+Compose runs two replicas of the `mlserver` service to represent ECS tasks after scaling out under load. On the private inference network, Compose DNS resolves `mlserver` to both replicas. Envoy uses that name to find the replicas and sends authenticated requests to them in round-robin order. [Compose configuration](compose.yaml)
 
-`just apply` runs on the host. It verifies artefacts from S3, loads models through the MLServer APIs one worker at a time, then updates the Envoy listener through xDS. It probes both workers and the gateway before recording success. A failed apply restores the last successful state. To undo a successful change, republish the desired state to S3 and apply again. [Apply script](bin/demo)
+The operator commands use the AWS CLI to write to MiniStack. Upload stores a version for later use. Enable copies that version into the serving directory and publishes its MLServer settings. Locally, `just restart` copies the serving directory from S3 before recreating Envoy and the two replicas. [Model script](bin/model) · [Restart script](bin/platform)

@@ -40,11 +40,11 @@ mlflow.sklearn.save_model(
     ],
 )
 
-# Relative paths let the same bundle be downloaded from S3 on any worker.
+# Relative paths let MLServer load the bundle staged from S3.
 settings = {
     "name": "tiny-regressor",
     "implementation": "mlserver_mlflow.MLflowRuntime",
-    "parameters": {"uri": "./model"},
+    "parameters": {"uri": "./model", "version": "1"},
 }
 (bundle / "model-settings.json").write_text(json.dumps(settings, indent=2) + "\n")
 

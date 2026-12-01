@@ -1,0 +1,227 @@
+static_resources:
+  listeners:
+    - name: https
+      address: { socket_address: { address: 0.0.0.0, port_value: 8443 } }
+      filter_chains:
+        - transport_socket:
+            name: envoy.transport_sockets.tls
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+              common_tls_context:
+                tls_certificates:
+                  - certificate_chain: { filename: /secrets/localhost.crt }
+                    private_key: { filename: /secrets/localhost.key }
+          filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: gateway
+                normalize_path: true
+                path_with_escaped_slashes_action: REJECT_REQUEST
+                request_timeout: 5s
+                route_config:
+                  name: inference
+                  virtual_hosts:
+                    - name: gateway
+                      domains: ["*"]
+                      request_headers_to_remove: [authorization, cookie]
+                      routes:
+                        # Use the callback host before the mock provider sets a sign-in cookie
+                        - match:
+                            path_separated_prefix: /staff
+                            headers:
+                              - name: ":authority"
+                                string_match:
+                                  { exact: "localhost:8443", ignore_case: true }
+                                invert_match: true
+                          redirect:
+                            {
+                              https_redirect: true,
+                              host_redirect: "localhost:8443",
+                              response_code: TEMPORARY_REDIRECT,
+                            }
+                          typed_per_filter_config: &without_oauth
+                            envoy.filters.http.oauth2:
+                              "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+                              disabled: true
+                        - match: { path: /staff }
+                          direct_response:
+                            {
+                              status: 200,
+                              body: { inline_string: "Signed in as staff" },
+                            }
+                        # The OAuth filter handles the callback and logout before routing
+                        - match: { path: /staff/callback }
+                          direct_response: { status: 404 }
+                        - match: { path: /staff/logout }
+                          direct_response: { status: 404 }
+                        # Match only inference and readiness paths, keeping model management private
+                        - match:
+                            safe_regex:
+                              {
+                                regex: "^/staff/inference/v2/models/[a-z0-9][a-z0-9_-]*/infer$",
+                              }
+                            headers:
+                              [
+                                {
+                                  name: ":method",
+                                  string_match: { exact: POST },
+                                },
+                              ]
+                          route: &model_route
+                            cluster: inference
+                            regex_rewrite:
+                              pattern: { regex: "^/[^/]+/inference" }
+                              substitution: ""
+                            timeout: 2s
+                        - match:
+                            safe_regex:
+                              {
+                                regex: "^/staff/inference/v2/models/[a-z0-9][a-z0-9_-]*/ready$",
+                              }
+                            headers:
+                              [
+                                {
+                                  name: ":method",
+                                  string_match: { exact: GET },
+                                },
+                              ]
+                          route: *model_route
+                        - match:
+                            safe_regex:
+                              {
+                                regex: "^/(local|remote)/inference/v2/models/[a-z0-9][a-z0-9_-]*/infer$",
+                              }
+                            headers:
+                              [
+                                {
+                                  name: ":method",
+                                  string_match: { exact: POST },
+                                },
+                              ]
+                          route: *model_route
+                          typed_per_filter_config: *without_oauth
+                        - match: { path: /ready }
+                          route:
+                            {
+                              cluster: inference,
+                              prefix_rewrite: /v2/health/ready,
+                              timeout: 2s,
+                            }
+                          typed_per_filter_config: *without_oauth
+                        - match: { prefix: / }
+                          direct_response: { status: 404 }
+                          typed_per_filter_config: *without_oauth
+                http_filters:
+                  # Bound the rate and size of requests before MLServer runs inference
+                  - name: envoy.filters.http.local_ratelimit
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+                      stat_prefix: inference_rate
+                      token_bucket:
+                        {
+                          max_tokens: 30,
+                          tokens_per_fill: 10,
+                          fill_interval: 1s,
+                        }
+                      filter_enabled:
+                        {
+                          default_value:
+                            { numerator: 100, denominator: HUNDRED },
+                        }
+                      filter_enforced:
+                        {
+                          default_value:
+                            { numerator: 100, denominator: HUNDRED },
+                        }
+                  - name: envoy.filters.http.buffer
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.buffer.v3.Buffer
+                      max_request_bytes: 16384
+                  # Use the mock provider for the staff authorisation code flow
+                  - name: envoy.filters.http.oauth2
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.oauth2.v3.OAuth2
+                      config:
+                        authorization_endpoint: http://oidc.localhost:8080/staff/authorize
+                        token_endpoint:
+                          {
+                            uri: "http://oidc.localhost:8080/staff/token",
+                            cluster: oidc,
+                            timeout: 2s,
+                          }
+                        redirect_uri: https://localhost:8443/staff/callback
+                        redirect_path_matcher:
+                          { path: { exact: /staff/callback } }
+                        signout_path: { path: { exact: /staff/logout } }
+                        auth_scopes: [openid]
+                        auth_type: BASIC_AUTH
+                        use_refresh_token: false
+                        credentials:
+                          client_id: demo-staff
+                          token_secret: { name: client-secret }
+                          hmac_secret: { name: cookie-secret }
+                  - name: envoy.filters.http.jwt_authn
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication
+                      providers:
+                        local:
+                          issuer: urn:mlops-demo:local
+                          audiences: [demo-inference]
+                          require_expiration: true
+                          from_headers:
+                            [{ name: Authorization, value_prefix: "Bearer " }]
+                          local_jwks: { filename: /runtime/jwks.json }
+                        remote:
+                          issuer: http://oidc.localhost:8080/staff
+                          audiences: [demo-inference]
+                          require_expiration: true
+                          from_headers:
+                            [{ name: Authorization, value_prefix: "Bearer " }]
+                          remote_jwks:
+                            http_uri:
+                              {
+                                uri: "http://oidc.localhost:8080/staff/jwks",
+                                cluster: oidc,
+                                timeout: 2s,
+                              }
+                            cache_duration: 300s
+                      rules:
+                        - match: { prefix: /local/ }
+                          requires: { provider_name: local }
+                        - match: { prefix: /remote/ }
+                          requires: { provider_name: remote }
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  secrets:
+    - name: client-secret
+      generic_secret: { secret: { filename: /secrets/client-secret } }
+    - name: cookie-secret
+      generic_secret: { secret: { filename: /secrets/cookie-secret } }
+  clusters:
+    # Compose DNS returns both MLServer replicas for this name
+    - name: inference
+      type: STRICT_DNS
+      dns_lookup_family: V4_ONLY
+      connect_timeout: 1s
+      lb_policy: ROUND_ROBIN
+      load_assignment:
+        cluster_name: inference
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    { socket_address: { address: mlserver, port_value: 8080 } }
+    # Dial the mock provider on the container network using the browser issuer URL
+    - name: oidc
+      type: STRICT_DNS
+      dns_lookup_family: V4_ONLY
+      connect_timeout: 1s
+      load_assignment:
+        cluster_name: oidc
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    { socket_address: { address: oidc, port_value: 8080 } }

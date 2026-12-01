@@ -1,52 +1,43 @@
 name: mlops-demo
 
-# Demo behaviour
-# Both workers read a local model repository staged from S3 and have separate writable caches
-x-worker: &worker
-  image: mlops-demo-mlserver
-  build: ./docker/mlserver
-  command: [start, /runtime/mlserver]
-  read_only: true
-  environment:
-    HOME: /tmp
-    XDG_CACHE_HOME: /tmp/cache
-    HF_HOME: /tmp/huggingface
-    HF_HUB_OFFLINE: "1"
-    TRANSFORMERS_OFFLINE: "1"
-    MLFLOW_TRACKING_URI: file:///tmp/mlruns
-    OMP_NUM_THREADS: "1"
-    OPENBLAS_NUM_THREADS: "1"
-    TF_CPP_MIN_LOG_LEVEL: "2"
-  tmpfs:
-    - /tmp:mode=1777
-  volumes:
-    - ${RUNTIME_DIR:-./scratch/demo/runtime}:/runtime:ro,z
-  networks: [inference]
-
 services:
   # Demo behaviour
-  # Service names address the data plane and loopback ports expose the operator APIs
-  worker-a:
-    <<: *worker
-    ports:
-      - "127.0.0.1:18081:8080"
-  worker-b:
-    <<: *worker
-    ports:
-      - "127.0.0.1:18082:8080"
+  # Two replicas stand in for ECS tasks added under load and load the same S3 models at startup
+  mlserver:
+    image: mlops-demo-mlserver
+    build: ./docker/mlserver
+    scale: 2
+    command: [start, /runtime/mlserver]
+    read_only: true
+    environment:
+      HOME: /tmp
+      XDG_CACHE_HOME: /tmp/cache
+      HF_HOME: /tmp/huggingface
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      MLFLOW_TRACKING_URI: file:///tmp/mlruns
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      TF_CPP_MIN_LOG_LEVEL: "2"
+    tmpfs:
+      - /tmp:mode=1777
+    volumes:
+      - ${DEMO_DIR:-./scratch/demo}/serving:/runtime:ro,z
+    # Keep the model APIs reachable only from Envoy
+    networks: [inference]
 
   # Demo behaviour
-  # Publish the authenticated listener and keep the read-only operator endpoint on loopback
+  # Envoy reads the routes and access settings at startup
   envoy:
     image: mlops-demo-envoy
     build: ./docker/envoy
-    command: [-c, /runtime/bootstrap.json, --concurrency, "1"]
+    command: [-c, /runtime/envoy.yaml, --concurrency, "1"]
     read_only: true
     ports:
       - "8443:8443"
-      - "127.0.0.1:19901:9901"
     volumes:
-      - ${RUNTIME_DIR:-./scratch/demo/runtime}:/runtime:ro,z
+      - ${DEMO_DIR:-./scratch/demo}/serving/envoy.yaml:/runtime/envoy.yaml:ro,z
+      - ${DEMO_DIR:-./scratch/demo}/serving/jwks.json:/runtime/jwks.json:ro,z
       - ${DEMO_DIR:-./scratch/demo}/gateway:/secrets:ro,z
     networks: [demo, inference]
 

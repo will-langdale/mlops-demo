@@ -3,7 +3,6 @@ set -euo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/../bin/common.sh"
 
 use_temp
-bin/demo probe
 api -f "$gateway/ready" >/dev/null
 local_token=$(bin/token local)
 remote_token=$(bin/token remote)
@@ -47,19 +46,15 @@ infer "/remote$classifier/infer" examples/huggingface/request.json -H "Authoriza
 
 # Demo behaviour
 # Follow the real browser redirect and submit only the synthetic mock staff form
-staff_ready="$gateway/staff$regressor/ready"
+staff_login="$gateway/staff"
 browser=(-H 'Accept: text/html')
-expect_status 302 "${browser[@]}" "$staff_ready"
-if [[ $gateway == https://localhost:8443 ]]; then
-    staff_ready="https://127.0.0.1:8443/staff$regressor/ready"
-    expect_status 307 "$staff_ready"
-fi
-authorise=$(api -fsSL "${sso_curl[@]}" "${browser[@]}" -o "$work/login" -w '%{url_effective}' "$staff_ready")
+expect_status 302 "${browser[@]}" "$staff_login"
+expect_status 307 https://127.0.0.1:8443/staff
+authorise=$(api -fsSL "${sso_curl[@]}" "${browser[@]}" -o "$work/login" -w '%{url_effective}' "$staff_login")
 [[ $authorise == "$issuer/authorize?"* ]] || fail "Unexpected staff sign-in URL"
 grep -q 'name="username"' "$work/login"
 api -fsSL "${sso_curl[@]}" "${browser[@]}" --data-urlencode username=demo-staff "$authorise" >"$work/signed-in"
-grep -Fq '<h1>Signed in as staff</h1>' "$work/signed-in"
-grep -Fq '<p>The model is ready.</p>' "$work/signed-in"
+grep -Fxq 'Signed in as staff' "$work/signed-in"
 expect_status 200 "${sso_curl[@]}" "$gateway/staff$regressor/ready"
 [[ ! -s $work/response ]] || fail "Expected an empty readiness response for API clients"
 infer "/staff$regressor/infer" "$request" "${sso_curl[@]}" | check_regression

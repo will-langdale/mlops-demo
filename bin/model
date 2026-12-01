@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Bundle paths are relative to the operator's working directory
+caller=$PWD
+source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
+source "$(dirname -- "${BASH_SOURCE[0]}")/models.sh"
+
+case "${1:-}" in
+    upload)
+        [[ $# == 4 ]] || fail "Usage  bin/model upload NAME VERSION BUNDLE"
+        check_name "$2"
+        check_version "$3"
+        bundle=$4
+        [[ $bundle == /* ]] || bundle=$caller/$bundle
+        lock_demo
+        upload_model "$2" "$3" "$bundle"
+        ;;
+    enable)
+        [[ $# == 3 ]] || fail "Usage  bin/model enable NAME VERSION"
+        check_name "$2"
+        check_version "$3"
+        lock_demo
+        use_temp
+        enable_model "$2" "$3"
+        ;;
+    retire)
+        [[ $# == 2 ]] || fail "Usage  bin/model retire NAME"
+        check_name "$2"
+        lock_demo
+        # Remove only the serving copy so any uploaded version can still be enabled
+        bin/ministack s3 rm "$serving/mlserver/$2/model-settings.json" --only-show-errors
+        bin/ministack s3 rm "$serving/artefacts/$2/" --recursive --only-show-errors
+        printf 'Retired %s for the next restart\n' "$2"
+        ;;
+    *) fail "Usage  bin/model upload|enable|retire" ;;
+esac

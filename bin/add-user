@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
+
+[[ $# == 1 ]] || fail "Usage  bin/add-user NAME"
+check_name "$1"
+[[ $1 != demo ]] || fail "The demo user already exists"
+lock_demo
+use_temp
+key="$demo_dir/users/$1.key"
+bin/ministack s3 cp "$serving/jwks.json" "$work/jwks.json" --only-show-errors
+
+# Each local JWT user gets a private signing key on the host
+if [[ ! -s $key ]]; then
+    (
+        umask 077
+        mkdir -p "$demo_dir/users"
+        openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$work/user.key" 2>/dev/null
+        mv "$work/user.key" "$key"
+    )
+fi
+# Keep only public verification keys in S3 and preserve existing users
+jwk=$(public_jwk "$key" "$1")
+jq --argjson key "$jwk" '
+    if any(.keys[]; .kid == $key.kid and . != $key) then error("Key ID already in use")
+    elif any(.keys[]; .kid == $key.kid) then .
+    else .keys += [$key] end
+' "$work/jwks.json" >"$work/next.json"
+bin/ministack s3 cp "$work/next.json" "$serving/jwks.json" --only-show-errors
+printf 'Added %s for the next restart. Sign a token with bin/token local %s\n' "$1" "$1"
