@@ -15,7 +15,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 FROM base
 # Demo behaviour
-# MLflow loads registered model artefacts and the sidecar writes the repository settings
+# The sidecar downloads model artefacts and writes local settings for the MLflow runtime
 COPY --from=build /opt/deps /opt/deps
 RUN install -d -o 65532 -g 65532 /runtime/models
 ENV PYTHONDONTWRITEBYTECODE=1

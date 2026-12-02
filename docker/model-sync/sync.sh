@@ -4,58 +4,71 @@ set -eu
 
 repository=/runtime/models
 mlserver=http://127.0.0.1:8080/v2
-desired=/tmp/production-models
+artefacts=s3://$S3_BUCKET/mlflow/
+deployment=s3://$S3_BUCKET/deployment/$DEPLOY_ENV/manifest.json
+desired=/tmp/desired-models
 health=/tmp/health
 
-list_production() {
-    local page token=''
-    : >"$desired"
-    while :; do
-        page=$(curl -fsS --max-time 5 -G \
-            --data-urlencode "page_token=$token" \
-            "$MLFLOW_TRACKING_URI/api/2.0/mlflow/registered-models/search") || return 1
-        jq -r '(.registered_models // [])[] | .name as $name
-            | select($name | test("^[a-z0-9][a-z0-9_-]*$"))
-            | .aliases[]? | select(.alias == "production")
-            | .version | tostring | select(test("^[1-9][0-9]*$"))
-            | "\($name) \(.)"' <<EOF >>"$desired" || return 1
-$page
-EOF
-        token=$(
-            jq -r '.next_page_token // empty' <<EOF
-$page
-EOF
-        ) || return 1
-        [ -n "$token" ] || return 0
-    done
+read_manifest() {
+    aws s3 cp "$deployment" /tmp/manifest.json --only-show-errors || return 1
+    jq -rs --arg prefix "$artefacts" '
+        def valid:
+            all(.[]; .alias == "champion"
+                and (.name | test("^[a-z0-9][a-z0-9_-]*\\z"))
+                and (.version | test("^[1-9][0-9]*\\z"))
+                and (.artifact_uri | startswith($prefix) and length > ($prefix | length)
+                    and (test("[[:cntrl:]\\\\]") | not)))
+            and (map(.name) | length == (unique | length));
+        if length == 1 and (.[0] | type == "array" and valid) then
+            .[0][] | [.name, .version, .artifact_uri] | @tsv
+        else
+            error("Invalid deployment manifest")
+        end
+    ' /tmp/manifest.json >"$desired"
 }
 
 load_model() {
-    local name=$1 version=$2 settings previous ready
-    settings=$repository/$name/model-settings.json
+    local name=$1 version=$2 uri=$3 directory settings ready digest bundle old
+    directory=$repository/$name
+    settings=$directory/model-settings.json
     ready=$mlserver/models/$name/versions/$version/ready
-    if [ -f "$settings" ] && curl -fs --max-time 2 "$ready" >/dev/null; then
+    digest=$(printf '%s' "$uri" | sha256sum) || return 1
+    # Hide bundles from MLServer's recursive settings discovery
+    bundle=$directory/.artefacts-$version-${digest%% *}
+    mkdir -p "$directory" || return 1
+    jq -n --arg name "$name" --arg version "$version" --arg path "$bundle" '{
+        name: $name, implementation: "mlserver_mlflow.MLflowRuntime",
+        parameters: {uri: $path, version: $version}
+    }' >"$settings.next" || return 1
+
+    if cmp -s "$settings.next" "$settings" && curl -fs --max-time 2 "$ready" >/dev/null; then
         return 0
     fi
 
-    mkdir -p "${settings%/*}" || return 1
-    previous=''
-    if [ -f "$settings" ]; then
-        previous=$(cat "$settings") || return 1
+    # Stage a complete bundle before publishing settings to the local repository
+    if [ ! -s "$bundle/MLmodel" ]; then
+        rm -rf "$directory/.download" "$bundle" || return 1
+        aws s3 cp "${uri%/}/" "$directory/.download/" --recursive --only-show-errors || return 1
+        [ -s "$directory/.download/MLmodel" ] || return 1
+        mv "$directory/.download" "$bundle" || return 1
     fi
-    jq -n --arg name "$name" --arg version "$version" '{
-        name: $name, implementation: "mlserver_mlflow.MLflowRuntime",
-        parameters: {uri: ("models:/" + $name + "/" + $version), version: $version}
-    }' >"$settings.next" && mv "$settings.next" "$settings" || return 1
 
-    # MLServer fetches and loads the exact version through its native runtime
+    rm -f "$settings.previous" || return 1
+    if [ -f "$settings" ]; then
+        cp "$settings" "$settings.previous" || return 1
+    fi
+    mv "$settings.next" "$settings" || return 1
     if curl -fsS --max-time 90 -X POST "$mlserver/repository/models/$name/load" >/dev/null \
         && curl -fsS --max-time 2 "$ready" >/dev/null; then
+        rm -f "$settings.previous" || return 1
+        for old in "$directory"/.artefacts-*; do
+            [ "$old" = "$bundle" ] || rm -rf "$old" || return 1
+        done
         printf 'Loaded %s version %s\n' "$name" "$version"
         return 0
     fi
-    if [ -n "$previous" ]; then
-        printf '%s\n' "$previous" >"$settings.next" && mv "$settings.next" "$settings"
+    if [ -f "$settings.previous" ]; then
+        mv "$settings.previous" "$settings"
     else
         rm -f "$settings"
     fi
@@ -63,23 +76,24 @@ load_model() {
 }
 
 sync_models() {
-    local name version settings status ready=true
-    # Only retire models after a complete registry read
-    list_production || return 1
-    while read -r name version; do
-        load_model "$name" "$version" || ready=false
+    local name version uri settings status ready=true tab
+    # Missing or invalid S3 data leaves the current serving state in place
+    read_manifest || return 1
+    tab=$(printf '\t')
+    while IFS="$tab" read -r name version uri; do
+        load_model "$name" "$version" "$uri" || ready=false
     done <"$desired"
     for settings in "$repository"/*/model-settings.json; do
         [ -f "$settings" ] || continue
         name=${settings%/*}
         name=${name##*/}
-        if grep -q "^$name " "$desired"; then
+        if grep -q "^$name$tab" "$desired"; then
             continue
         fi
         status=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' \
             -X POST "$mlserver/repository/models/$name/unload") || return 1
         case "$status" in
-            200 | 404) rm "$settings" && printf 'Retired %s\n' "$name" || return 1 ;;
+            200 | 404) rm -rf "${settings%/*}" && printf 'Retired %s\n' "$name" || return 1 ;;
             *) return 1 ;;
         esac
     done

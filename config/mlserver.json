@@ -1,3 +1,4 @@
 {
-  "parallel_workers": 0
+  "parallel_workers": 0,
+  "load_models_at_startup": false
 }

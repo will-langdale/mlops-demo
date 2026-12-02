@@ -1,6 +1,12 @@
 # MLOps demo
 
-Upload models to MLflow, promote them on two running replicas and call them through an authenticated gateway.
+Serve models from MLflow on two MLServer replicas and call them through an authenticated gateway.
+
+In this demo:
+
+* MLflow is in one environment
+* MLServer is in a second
+* They communicate only via a shared S3 bucket
 
 ## Run the demo
 
@@ -8,18 +14,17 @@ You need Docker with Compose, just, uv, AWS CLI v2, Bash, curl, jq, flock, OpenS
 
 ```sh
 just up
+```
+
+The first run registers a small regressor and a text classifier in MLflow and gives both the `champion` alias. When the gateway is ready, run the walkthrough to check both predictions, staff sign-in, locally signed JWTs and machine tokens verified against a remote JWKS.
+
+If you are reusing an older demo registry, give `tiny-regressor` and `tiny-classifier` the `champion` alias before running the test. [Open MLflow](http://localhost:5000)
+
+```sh
 just test
 ```
 
-The first run packages a small scikit-learn regressor and a Hugging Face classifier, then registers and promotes both in MLflow. `just up` starts both serving replicas. The walkthrough checks both predictions and all three ways to sign in.
-
-| Route prefix | What it demonstrates                                            |
-| ------------ | --------------------------------------------------------------- |
-| `/staff`     | Browser sign-in through a mock identity provider                |
-| `/local`     | JWTs signed locally and verified against configured public keys |
-| `/remote`    | Machine tokens verified against the issuer’s remote JWKS        |
-
-Open the staff page in your browser. If prompted, accept the demo’s self-signed certificate for `localhost`. Enter `demo-staff` in the username field, leave the optional claims field empty and select **Sign-in**. The page will show **Signed in as staff**. [Open the staff page](https://localhost:8443/staff)
+Open the staff page and accept the self-signed certificate if prompted. Enter `demo-staff`, leave the optional claims field empty and select **Sign-in**. You should see **Signed in as staff**. [Open the staff page](https://localhost:8443/staff)
 
 Call the regressor with a local JWT. The prediction is `20` and the response includes the model version.
 
@@ -31,28 +36,6 @@ curl --fail-with-body --cacert scratch/demo/gateway/localhost.crt \
   https://localhost:8443/local/inference/v2/models/tiny-regressor/infer
 ```
 
-## Promote a model while inference is running
-
-Upload the classifier under a new name. Use the directory containing `MLmodel`. MLflow assigns a version number and the command prints a link to it.
-
-```sh
-just upload-model live-classifier models/mlflow/artefacts/tiny-classifier/model
-```
-
-Open that link and add the alias `production` to the version. In a few seconds `docker compose logs model-sync model-sync-2` shows both replicas loading `live-classifier`. Send the classifier request to see the model version, label and score. Before promotion this request returns HTTP 404. [Open MLflow](http://localhost:5000)
-
-```sh
-curl --fail-with-body --cacert scratch/demo/gateway/localhost.crt \
-  -H "Authorization: Bearer $(bin/token local)" \
-  -H 'Content-Type: application/json' \
-  --data-binary @examples/huggingface/request.json \
-  https://localhost:8443/local/inference/v2/models/live-classifier/infer
-```
-
-To promote a newer version or roll back, move the `production` alias to the version you want in MLflow. Each replica applies the change on its next poll.
-
-When you are done, remove the `production` alias in MLflow. The classifier request returns HTTP 404 again after both replicas catch up. Its versions stay in the registry.
-
 ## Give another local user access
 
 ```sh
@@ -60,12 +43,12 @@ just add-user alice
 just restart
 ```
 
-Use `bin/token local alice` in an inference request to authenticate as Alice. The demo keeps Alice’s signing key in `scratch/demo/users/` and publishes her public verification key to S3. `just restart` fetches the updated key set and recreates Envoy.
+Use `bin/token local alice` in the inference request to authenticate as Alice. The signing key stays on your machine and the gateway picks up the public key from S3 on restart. [Platform script](bin/platform)
 
-Run `just test-lifecycle` to check live rollouts on both replicas and access changes. Use `just down` to stop the demo and retain the MLflow registry and S3 data.
+Run `just down` to stop the demo. The MLflow registry and S3 data are kept for the next run.
 
 ## How it works
 
-Each MLServer and sidecar pair represents an ECS task. The sidecar polls the MLflow registry, writes a small settings file for each selected version and calls its local MLServer. MLServer fetches both types of model through its native MLflow runtime. Envoy uses Compose DNS and the sidecar readiness check to route authenticated requests to the replicas in round-robin order. [Compose configuration](compose.yaml) · [Sidecar script](docker/model-sync/sync.sh)
+Moving `champion` to another version of the same model updates what is served at the same URL. The publisher writes the selected versions to `deployment/local/manifest.json` in the shared S3 bucket. Each controller reads the manifest and loads the artefacts into its local MLServer. [Publisher script](docker/model-sync/publish.sh) · [Controller script](docker/model-sync/sync.sh)
 
-The MLflow UI is available on loopback for local operators. MLflow stores registry metadata in SQLite and proxies artefacts to MiniStack. Compose mounts the checked-in configuration read-only. The AWS CLI creates the demo bucket and transfers the local JWT verification keys. [Model script](bin/model) · [Platform script](bin/platform)
+Compose puts MLflow and MLServer on separate networks. MiniStack uses disposable credentials to emulate the shared cross-account bucket, and Envoy routes authenticated requests to both replicas. [Compose configuration](compose.yaml)

@@ -49,6 +49,22 @@ expect_version() {
         '.model_version == $version and any(.outputs[]; .name == "label" and .data == ["LABEL_0"])' >/dev/null
 }
 
+check_manifest() {
+    local version=$1 uri
+    bin/ministack s3 cp "$deployment_uri" "$work/manifest.json" --only-show-errors
+    uri=$(jq -er --arg name "$name" --arg version "$version" '
+        .[] | select(.name == $name and .version == $version and .alias == "champion") | .artifact_uri
+    ' "$work/manifest.json") || fail "Expected $name version $version in the S3 deployment"
+    [[ $uri == "$bucket/mlflow/"* ]] || fail "Expected artefacts in the shared bucket"
+    bin/ministack s3api head-object --bucket "${bucket#s3://}" --key "${uri#"$bucket/"}/MLmodel" >/dev/null
+}
+
+# Controllers can reach local MLServer and S3 from their task network
+for service in model-sync model-sync-2; do
+    docker compose exec -T "$service" sh -c '! curl -s -o /dev/null --max-time 2 http://mlflow:5000/health' </dev/null \
+        || fail "$service can reach MLflow from the inference network"
+done
+
 # Exercise the MLflow UI's alias operations through the registry API on both replicas
 before=$(containers mlserver mlserver-2 envoy)
 [[ $(wc -l <<<"$before") == 3 ]] || fail "Expected Envoy and both MLServer replicas to be running"
@@ -56,19 +72,22 @@ before=$(containers mlserver mlserver-2 envoy)
 just upload-model "$name" "$bundle"
 uploaded=true
 [[ $(infer "$name" "$old_token" "$request" -o /dev/null -w '%{http_code}') == 404 ]]
-set_production_alias "$name" 1
+set_champion_alias "$name" 1
 wait_for_version 1
+check_manifest 1
 expect_version 1
 
 # Both running replicas follow new versions and retirement
 just upload-model "$name" "$bundle"
-set_production_alias "$name" 2
+set_champion_alias "$name" 2
 wait_for_version 2
+check_manifest 2
 expect_version 2
-set_production_alias "$name" 1
+set_champion_alias "$name" 1
 wait_for_version 1
+check_manifest 1
 expect_version 1
-mlflow_json DELETE registered-models/alias "$(jq -cn --arg name "$name" '{name:$name, alias:"production"}')" >/dev/null
+mlflow_json DELETE registered-models/alias "$(jq -cn --arg name "$name" '{name:$name, alias:"champion"}')" >/dev/null
 for service in model-sync model-sync-2; do
     docker compose exec -T "$service" sh -c '
         for attempt in $(seq 1 30); do
@@ -79,6 +98,8 @@ for service in model-sync model-sync-2; do
         exit 1
     ' sh "$name" </dev/null
 done
+bin/ministack s3 cp "$deployment_uri" "$work/manifest.json" --only-show-errors
+jq -e --arg name "$name" 'all(.[]; .name != $name)' "$work/manifest.json" >/dev/null
 [[ $(infer "$name" "$old_token" "$request" -o /dev/null -w '%{http_code}') == 404 ]]
 [[ $(containers mlserver mlserver-2 envoy) == "$before" ]]
 

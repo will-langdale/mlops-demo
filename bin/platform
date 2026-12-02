@@ -56,7 +56,7 @@ seed_models() {
         bundle=models/mlflow/artefacts/$name/model
         [[ -s $bundle/MLmodel ]] || just build-models
         version=$(upload_model "$name" "$bundle")
-        set_production_alias "$name" "$version"
+        set_champion_alias "$name" "$version"
     done
 }
 
@@ -80,8 +80,8 @@ case "${1:-}" in
         seed_s3
         seed_models
         fetch_jwks
-        docker compose build mlserver model-sync envoy
-        docker compose up -d --no-build mlserver model-sync mlserver-2 model-sync-2
+        docker compose build mlserver model-sync mlflow-publisher envoy
+        docker compose up -d --no-build mlflow-publisher mlserver model-sync mlserver-2 model-sync-2
         docker compose up -d --no-build --force-recreate envoy
         wait_for_gateway
         ;;

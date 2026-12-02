@@ -39,8 +39,8 @@ upload_model() {
     jq -er '.model_version.version' <<<"$result"
 }
 
-set_production_alias() {
+set_champion_alias() {
     mlflow_json POST registered-models/alias "$(jq -cn --arg name "$1" --arg version "$2" \
-        '{name:$name, version:$version, alias:"production"}')" >/dev/null
-    printf 'Set production alias for %s version %s\n' "$1" "$2" >&2
+        '{name:$name, version:$version, alias:"champion"}')" >/dev/null
+    printf 'Set champion alias for %s version %s\n' "$1" "$2" >&2
 }

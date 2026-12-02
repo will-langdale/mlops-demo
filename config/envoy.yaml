@@ -206,7 +206,7 @@ static_resources:
       dns_lookup_family: V4_ONLY
       connect_timeout: 1s
       lb_policy: ROUND_ROBIN
-      # The sidecar marks the task ready after applying the registry on startup
+      # The sidecar marks the task ready after applying the S3 deployment manifest on startup
       common_lb_config:
         healthy_panic_threshold: { value: 0 }
         ignore_new_hosts_until_first_hc: true

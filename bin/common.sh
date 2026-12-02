@@ -11,6 +11,8 @@ mlflow=http://localhost:5000
 bucket=s3://${S3_BUCKET:-mlops-demo}
 # shellcheck disable=SC2034
 jwks_uri=$bucket/serving/jwks.json
+# shellcheck disable=SC2034
+deployment_uri=$bucket/deployment/${DEPLOY_ENV:-local}/manifest.json
 
 fail() {
     printf '%s\n' "$*" >&2

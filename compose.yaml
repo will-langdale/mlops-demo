@@ -1,5 +1,21 @@
 name: mlops-demo
 
+# Disposable credentials for the shared bucket in MiniStack
+x-s3: &s3
+  AWS_ACCESS_KEY_ID: demo
+  AWS_SECRET_ACCESS_KEY: demo
+  AWS_DEFAULT_REGION: us-east-1
+  AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+  AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+
+x-deployment: &deployment
+  <<: *s3
+  HOME: /tmp
+  AWS_ENDPOINT_URL_S3: http://ministack:4566
+  AWS_PAGER: ""
+  S3_BUCKET: ${S3_BUCKET:-mlops-demo}
+  DEPLOY_ENV: ${DEPLOY_ENV:-local}
+
 services:
   # Demo behaviour
   # Two MLServer and sidecar pairs stand in for the running ECS tasks
@@ -14,7 +30,6 @@ services:
       HF_HOME: /tmp/huggingface
       HF_HUB_OFFLINE: "1"
       TRANSFORMERS_OFFLINE: "1"
-      MLFLOW_TRACKING_URI: http://mlflow:5000
       OMP_NUM_THREADS: "1"
       OPENBLAS_NUM_THREADS: "1"
     tmpfs:
@@ -33,8 +48,7 @@ services:
     network_mode: service:mlserver
     read_only: true
     init: true
-    environment:
-      MLFLOW_TRACKING_URI: http://mlflow:5000
+    environment: *deployment
     tmpfs:
       - /tmp:mode=1777
     volumes:
@@ -64,19 +78,29 @@ services:
       - --artifacts-destination=s3://${S3_BUCKET:-mlops-demo}/mlflow
       - --workers=1
     environment:
+      <<: *s3
       MLFLOW_S3_ENDPOINT_URL: http://ministack:4566
-      AWS_DEFAULT_REGION: us-east-1
-      AWS_ACCESS_KEY_ID: demo
-      AWS_SECRET_ACCESS_KEY: demo
-      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
-      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
     ports:
       - "127.0.0.1:5000:5000"
     tmpfs:
       - /tmp:mode=1777
     volumes:
       - registry:/var/lib/mlflow
-    networks: [demo, inference]
+    networks: [registry]
+
+  # Poll the registry from its own network and publish the desired deployment to S3
+  mlflow-publisher:
+    image: mlops-demo-mlflow-publisher
+    build: ./docker/model-sync
+    entrypoint: ["/bin/sh", "/usr/local/bin/publish-models"]
+    read_only: true
+    init: true
+    environment:
+      <<: *deployment
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+    tmpfs:
+      - /tmp:mode=1777
+    networks: [registry]
 
   # Demo behaviour
   # Envoy reads the checked-in routes and the local copy of the S3 key set at startup
@@ -94,7 +118,7 @@ services:
     networks: [demo, inference]
 
   # Demo support
-  # MiniStack emulates S3 locally with disposable credentials and persistent bucket data
+  # MiniStack exposes the shared bucket to both sides and keeps the bucket data
   ministack:
     image: docker.io/ministackorg/ministack:1.5.45@sha256:fff1ea43e5cfd65726fc76ddcfa1c0cf8ca05048ee00ef6c91a927e22d882e34
     environment:
@@ -103,7 +127,7 @@ services:
       - "127.0.0.1:4566:4566"
     volumes:
       - s3:/tmp/ministack-data/s3
-    networks: [demo]
+    networks: [registry, inference]
 
   # Demo support
   # Mock sign-in demonstrates the authorisation code flow with synthetic staff identities
@@ -123,6 +147,7 @@ services:
 networks:
   demo:
   inference:
+  registry:
 
 volumes:
   s3:
